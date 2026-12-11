@@ -6,6 +6,48 @@ Windows、macOS、Linux 用系统自带的客户端挂载，客户机不需要�
 
 状态：开发中（MVP）。本仓库还不能用于生产。
 
+## 工作方式
+
+1. 用户用 SMB 连接网关的共享 `seafile`。
+2. Samba 在连接前运行 `seafgwctl mount <用户>`。
+3. seafgwd 向 seahub 插件申请这个用户的设备令牌（网关用 TLS 客户端证书证明身份），
+   再把用户能看到的非加密资料库挂载到 `/srv/seafgw/<用户>`（FUSE）。
+4. 读文件时按块下载并缓存。写入的文件在关闭后成批上传，一批生成一次提交
+   （安静 2 秒，最多 10 秒，最多 500 个改动）。
+5. 服务器上 head 已变时，服务器自动合并；同一文件两边都改时，生成冲突副本。
+6. 用户在网页“已连接设备”里删除 `seafgw@<网关名>` 后，网关在一个检查周期内断开该用户。
+
+## 快速试用
+
+需要 Docker（带 compose 插件）和能用 FUSE 的 Linux 主机。
+
+```sh
+cd deploy/demo
+./demo.sh up
+smbclient //127.0.0.1/seafile -p 1445 -U alice%demo-alice-smb -c ls
+```
+
+演示环境用 Seafile 社区版，固定密码，只用于试用。
+
+## 部署
+
+- 服务器端：`deploy/server/setup-server.sh` 把插件装进 Seafile 容器并登记网关；
+  `deploy/server/seafgw-tokenproxy.yml` 是做 mTLS 校验的 nginx。
+- 证书：`deploy/scripts/gen-pki.sh`。
+- 网关：`deploy/docker-compose.yml`，配置示例在 `deploy/gateway/`。
+
+## 已测试
+
+在 Seafile 社区版 13.0.32 上：
+
+- SMB 读写、改名、删除，网页下载的文件校验值一致；
+- 只读共享的资料库不能写，权限和网页一致；
+- 在网页删除网关设备后，SMB 会话断开；
+- Word 式保存（临时文件、两次改名）只产生一次提交；
+- 两个网关同时改同一文件时，生成冲突副本。
+
+还没有测试：Seafile 专业版的文件锁、14.0、Windows 和 macOS 客户端、pjdfstest、seaf-cli 一致性。
+
 ## 设计
 
 设计方案见 [docs/design.md](docs/design.md)。
