@@ -16,16 +16,25 @@ use serde::Deserialize;
 
 use crate::config::{Config, Token};
 
+/// A token and the Seafile user id it belongs to.
+pub struct Grant {
+    pub token: String,
+    /// Internal user id (Seafile 11 and later: `xxx@auth.local`). `None`
+    /// when the provider does not know it; then it is the login name.
+    pub username: Option<String>,
+}
+
 pub trait TokenProvider: Send + Sync {
-    /// Returns an API token for `email`.
-    fn token(&self, email: &str) -> Result<String>;
+    /// Returns an API token for the login name `email`.
+    fn token(&self, email: &str) -> Result<Grant>;
 }
 
 pub struct StaticTokens(HashMap<String, String>);
 
 impl TokenProvider for StaticTokens {
-    fn token(&self, email: &str) -> Result<String> {
-        self.0.get(email).cloned().ok_or_else(|| anyhow!("no static token for {email}"))
+    fn token(&self, email: &str) -> Result<Grant> {
+        let token = self.0.get(email).cloned().ok_or_else(|| anyhow!("no static token for {email}"))?;
+        Ok(Grant { token, username: None })
     }
 }
 
@@ -37,10 +46,11 @@ pub struct Delegated {
 #[derive(Deserialize)]
 struct TokenResp {
     token: String,
+    username: Option<String>,
 }
 
 impl TokenProvider for Delegated {
-    fn token(&self, email: &str) -> Result<String> {
+    fn token(&self, email: &str) -> Result<Grant> {
         let r = self
             .http
             .post(&self.url)
@@ -55,7 +65,8 @@ impl TokenProvider for Delegated {
             let body = r.text().unwrap_or_default();
             bail!("token request for {email}: HTTP {status}: {}", body.chars().take(200).collect::<String>());
         }
-        Ok(r.json::<TokenResp>()?.token)
+        let t: TokenResp = r.json()?;
+        Ok(Grant { token: t.token, username: t.username })
     }
 }
 

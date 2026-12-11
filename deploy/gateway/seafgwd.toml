@@ -1,0 +1,47 @@
+# seafgwd configuration. Copy to /etc/seafgw/seafgwd.toml and edit.
+
+[server]
+# seahub root.
+url = "https://seafile.example.com"
+# File server root. Default: <url>/seafhttp
+# fileserver_url = "https://seafile.example.com/seafhttp"
+
+[gateway]
+# 1 to 30 characters. Users see the device "seafgw@<name>" in seahub.
+name = "gw1"
+mount_root = "/srv/seafgw"
+cache_root = "/var/lib/seafgw"
+socket = "/run/seafgw/ctl.sock"
+block_cache_mb = 2048
+fuse_threads = 8
+# Seconds between token checks. A revoked device ends the user's session.
+check_interval_secs = 30
+kick_smb_sessions = true
+
+[users]
+# SMB user "zhang" -> Seafile account "zhang@example.com".
+email_domain = "example.com"
+# Remove "DOMAIN\" from the SMB user name (AD domain member).
+strip_domain = true
+# Explicit names win over email_domain.
+# map = { boss = "ceo@example.org" }
+
+[token]
+# Delegated signing by the seahub plugin seafgw_token, with mutual TLS.
+mode = "delegated"
+# Full URL of the token endpoint (the mTLS port of the Seafile server).
+url = "https://seafile.example.com:8443/api/v2.1/seafgw/user-token/"
+client_cert = "/etc/seafgw/pki/gateway.crt"
+client_key = "/etc/seafgw/pki/gateway.key"
+# CA of the server certificate, when it is a private CA.
+# ca = "/etc/seafgw/pki/server-ca.crt"
+
+[commit]
+quiet_ms = 2000
+max_delay_ms = 10000
+max_changes = 500
+poll_ms = 5000
+
+[locks]
+# auto: use Seafile file locks when the server is Seafile Pro.
+mode = "auto"

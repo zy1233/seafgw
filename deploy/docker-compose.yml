@@ -1,0 +1,31 @@
+# seafgw gateway: seafgwd + Samba in one container.
+#
+# ./config/seafgwd.toml   from deploy/gateway/seafgwd.toml
+# ./config/pki/           gateway.crt, gateway.key (and server-ca.crt)
+# ./config/users          optional local SMB users, "name:password" lines
+# ./config/smb.local.conf optional extra [global] settings (AD membership)
+services:
+  seafgw:
+    build:
+      context: ..
+    image: seafgw:latest
+    container_name: seafgw
+    restart: unless-stopped
+    ports:
+      - "${SEAFGW_SMB_PORT:-445}:445"
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    volumes:
+      - ./config:/etc/seafgw:ro
+      - seafgw-cache:/var/lib/seafgw
+      - seafgw-samba:/var/lib/samba
+    # seafgwd uploads pending changes before it stops.
+    stop_grace_period: 2m
+
+volumes:
+  seafgw-cache:
+  seafgw-samba:

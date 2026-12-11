@@ -1258,7 +1258,8 @@ impl Library {
         let send: Vec<(String, Vec<u8>)> = objs.into_iter().filter(|o| needed.contains(&o.0)).collect();
         self.sync.recv_fs(&send)?;
 
-        let desc = describe(&names);
+        let desc = diff_description(&base.root_id, &root_id, |id| self.store.get_dir(&self.id, id))
+            .unwrap_or_else(|| describe(&names));
         let commit = Commit::new_child(&base, &root_id, &self.cfg.user, &desc, now_secs(), &self.cfg.device_name);
         self.sync.put_commit(&commit)?;
         self.sync.update_head(&commit.commit_id)?;
@@ -1289,6 +1290,119 @@ impl Drop for Library {
     }
 }
 
+/// Commit description in the format of the Seafile desktop client
+/// (same wording as `diff_results_to_description()` in seafile-server).
+/// `None` when a directory object is not in the local store.
+pub(crate) fn diff_description(
+    old_root: &str,
+    new_root: &str,
+    load: impl Fn(&str) -> Option<SeafDir>,
+) -> Option<String> {
+    #[derive(Default)]
+    struct D {
+        added: Vec<(String, String)>,
+        deleted: Vec<(String, String)>,
+        modified: Vec<String>,
+        added_dirs: Vec<String>,
+        removed_dirs: Vec<String>,
+    }
+    fn entries(id: &str, load: &dyn Fn(&str) -> Option<SeafDir>) -> Option<Vec<Dirent>> {
+        if id == EMPTY_SHA1 {
+            return Some(Vec::new());
+        }
+        load(id).map(|d| d.entries)
+    }
+    fn walk(old: &str, new: &str, prefix: &str, load: &dyn Fn(&str) -> Option<SeafDir>, d: &mut D) -> Option<()> {
+        if old == new {
+            return Some(());
+        }
+        let o = entries(old, load)?;
+        let n = entries(new, load)?;
+        let om: HashMap<&str, &Dirent> = o.iter().map(|e| (e.name.as_str(), e)).collect();
+        let nm: HashMap<&str, &Dirent> = n.iter().map(|e| (e.name.as_str(), e)).collect();
+        for e in &n {
+            let path = format!("{prefix}{}", e.name);
+            match om.get(e.name.as_str()) {
+                None if e.is_dir() => {
+                    d.added_dirs.push(path.clone());
+                    walk(EMPTY_SHA1, &e.id, &format!("{path}/"), load, d)?;
+                }
+                None => d.added.push((path, e.id.clone())),
+                Some(oe) if oe.is_dir() && e.is_dir() => walk(&oe.id, &e.id, &format!("{path}/"), load, d)?,
+                Some(oe) if oe.is_dir() != e.is_dir() => {
+                    if oe.is_dir() {
+                        d.removed_dirs.push(path.clone());
+                        d.added.push((path, e.id.clone()));
+                    } else {
+                        d.deleted.push((path.clone(), oe.id.clone()));
+                        d.added_dirs.push(path);
+                    }
+                }
+                Some(oe) if oe.id != e.id => d.modified.push(path),
+                Some(_) => {}
+            }
+        }
+        for e in &o {
+            if !nm.contains_key(e.name.as_str()) {
+                let path = format!("{prefix}{}", e.name);
+                if e.is_dir() {
+                    d.removed_dirs.push(path);
+                } else {
+                    d.deleted.push((path, e.id.clone()));
+                }
+            }
+        }
+        Some(())
+    }
+    let mut d = D::default();
+    walk(old_root, new_root, "", &load, &mut d)?;
+
+    // A deleted and an added file with the same content is a rename or a move.
+    let mut renamed = Vec::new();
+    let mut moved = Vec::new();
+    let mut added = Vec::new();
+    for (path, id) in d.added {
+        if id != EMPTY_SHA1 {
+            if let Some(i) = d.deleted.iter().position(|(_, oid)| *oid == id) {
+                let (old, _) = d.deleted.remove(i);
+                let parent = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+                if parent(&old) == parent(&path) { renamed.push(path) } else { moved.push(path) }
+                continue;
+            }
+        }
+        added.push(path);
+    }
+    let base = |p: &String| p.rsplit('/').next().unwrap_or(p).to_string();
+    let mut lines = Vec::new();
+    let mut line = |verb: &str, list: &[String], unit: &str| {
+        match list.len() {
+            0 => {}
+            1 => lines.push(format!("{verb} \"{}\".", base(&list[0]))),
+            n => lines.push(format!("{verb} \"{}\" and {} more {unit}.", base(&list[0]), n - 1)),
+        }
+    };
+    line("Added", &added, "files");
+    let deleted: Vec<String> = d.deleted.into_iter().map(|x| x.0).collect();
+    line("Deleted", &deleted, "files");
+    line("Modified", &d.modified, "files");
+    line("Renamed", &renamed, "files");
+    line("Moved", &moved, "files");
+    match d.added_dirs.len() {
+        0 => {}
+        1 => lines.push(format!("Added directory \"{}\".", base(&d.added_dirs[0]))),
+        n => lines.push(format!("Added \"{}\" and {} more directories.", base(&d.added_dirs[0]), n - 1)),
+    }
+    match d.removed_dirs.len() {
+        0 => {}
+        1 => lines.push(format!("Removed directory \"{}\".", base(&d.removed_dirs[0]))),
+        n => lines.push(format!("Removed \"{}\" and {} more directories.", base(&d.removed_dirs[0]), n - 1)),
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines.join("\n"))
+}
+
 fn describe(names: &[String]) -> String {
     match names.len() {
         0 => "Changed directories through seafgw".to_string(),
@@ -1313,3 +1427,37 @@ fn _assert_send_sync() {
 
 #[allow(dead_code)]
 fn _unused(_: &Path, _: &mut dyn Write, _: &mut dyn Read) {}
+
+#[cfg(test)]
+mod desc_tests {
+    use super::*;
+
+    fn file(name: &str, id: &str) -> Dirent {
+        Dirent::new_file(name, id, 0, "u", 1)
+    }
+
+    #[test]
+    fn describes_like_the_desktop_client() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let (sub_old, sub_old_data) = SeafDir::new(vec![file("x.txt", &a)]).encode();
+        let (sub_new, sub_new_data) = SeafDir::new(vec![file("y.txt", &a), file("z.txt", &b)]).encode();
+        let (r_old, r_old_data) =
+            SeafDir::new(vec![Dirent::new_dir("d", &sub_old, 0), file("m.txt", &b)]).encode();
+        let (r_new, r_new_data) =
+            SeafDir::new(vec![Dirent::new_dir("d", &sub_new, 0), file("m.txt", &c)]).encode();
+        let objs: HashMap<String, Vec<u8>> = [
+            (sub_old, sub_old_data),
+            (sub_new, sub_new_data),
+            (r_old.clone(), r_old_data),
+            (r_new.clone(), r_new_data),
+        ]
+        .into_iter()
+        .collect();
+        let load = |id: &str| objs.get(id).and_then(|d| SeafDir::decode(id, d).ok());
+        let d = diff_description(&r_old, &r_new, load).unwrap();
+        assert_eq!(d, "Added \"z.txt\".\nModified \"m.txt\".\nRenamed \"y.txt\".");
+        assert!(diff_description(&r_old, &"f".repeat(40), |_| None).is_none());
+    }
+}

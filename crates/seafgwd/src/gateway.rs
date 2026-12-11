@@ -127,11 +127,12 @@ impl Gateway {
         }
         let email = self.cfg.seafile_user(smb_user)?;
         let (uid, gid) = unix_user(&dir_name.replace('+', "\\")).or_else(|_| unix_user(smb_user))?;
-        let token = self.tokens.token(&email)?;
-        let api = ApiClient::new(http_client(), &self.cfg.server.url, &token);
+        let grant = self.tokens.token(&email)?;
+        let api = ApiClient::new(http_client(), &self.cfg.server.url, &grant.token);
         let fs = Arc::new(SeafFs::new(self.fs_config(&dir_name), api).context("open Seafile session")?);
-        if fs.user() != email {
-            warn!(expected = %email, got = %fs.user(), "token belongs to another account");
+        let expected = grant.username.as_deref().unwrap_or(&email);
+        if fs.user() != expected {
+            warn!(%email, %expected, got = %fs.user(), "token belongs to another account");
             bail!("token for {email} belongs to {}", fs.user());
         }
 
