@@ -44,7 +44,10 @@ smbclient //127.0.0.1/seafile -p 1445 -U alice%demo-alice-smb -c ls
 - 只读共享的资料库不能写，权限和网页一致；
 - 在网页删除网关设备后，SMB 会话断开；
 - Word 式保存（临时文件、两次改名）只产生一次提交；
-- 两个网关同时改同一文件时，生成冲突副本。
+- 两个网关同时改同一文件时，生成冲突副本；
+- `tests/posix/posix_check.py` 的 30 项 POSIX 检查全部通过；
+- pjdfstest（open、mkdir、rmdir、unlink、rename、truncate、ftruncate）：126 个测试文件中 71 个全部通过。
+  其余失败都来自设计上不支持的功能：权限位、属主、多用户、符号链接、硬链接、FIFO 和设备文件。
 
 还没有测试：Seafile 专业版的文件锁、14.0、Windows 和 macOS 客户端、pjdfstest、seaf-cli 一致性。
 
