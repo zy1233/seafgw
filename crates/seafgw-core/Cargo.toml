@@ -1,0 +1,25 @@
+[package]
+name = "seafgw-core"
+description = "Core library of seafgw: read/write access to Seafile libraries over the HTTP sync protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+hex.workspace = true
+flate2.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+libc.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tiny_http = "0.12"

@@ -1,0 +1,48 @@
+# Seafile CE 13.0 test server for seafgw integration tests.
+# CE speaks the same sync protocol as Pro. Pro-only features (file locks)
+# are covered by the mock server in seafgw-core tests.
+# Pro: replace the image with seafileltd/seafile-pro-mc:13.0-latest
+# (needs a login to docker.seadrive.org).
+services:
+  db:
+    image: mariadb:10.11
+    environment:
+      MYSQL_ROOT_PASSWORD: seafgw-root
+      MYSQL_LOG_CONSOLE: "true"
+      MARIADB_AUTO_UPGRADE: "1"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 30
+  redis:
+    image: redis:7
+  seafile:
+    image: ${SEAFILE_IMAGE:-seafileltd/seafile-mc:13.0-latest}
+    ports:
+      - "${SEAFILE_PORT:-8000}:80"
+    environment:
+      SEAFILE_MYSQL_DB_HOST: db
+      SEAFILE_MYSQL_DB_USER: seafile
+      SEAFILE_MYSQL_DB_PASSWORD: seafgw-db
+      INIT_SEAFILE_MYSQL_ROOT_PASSWORD: seafgw-root
+      SEAFILE_MYSQL_DB_CCNET_DB_NAME: ccnet_db
+      SEAFILE_MYSQL_DB_SEAFILE_DB_NAME: seafile_db
+      SEAFILE_MYSQL_DB_SEAHUB_DB_NAME: seahub_db
+      TIME_ZONE: UTC
+      INIT_SEAFILE_ADMIN_EMAIL: admin@seafgw.test
+      INIT_SEAFILE_ADMIN_PASSWORD: seafgw-admin
+      SEAFILE_SERVER_HOSTNAME: ${SEAFILE_HOSTNAME:-127.0.0.1:8000}
+      SEAFILE_SERVER_PROTOCOL: http
+      SITE_ROOT: /
+      NON_ROOT: "false"
+      JWT_PRIVATE_KEY: seafgw-test-jwt-private-key-0123456789abcdef0123456789
+      SEAFILE_LOG_TO_STDOUT: "true"
+      ENABLE_SEADOC: "false"
+      CACHE_PROVIDER: redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
