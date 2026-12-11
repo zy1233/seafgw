@@ -66,7 +66,8 @@ CONF
     printf 'alice:demo-alice-smb\nadmin:demo-admin-smb\n' > run/gateway/users
     chmod 600 run/gateway/users run/gateway/pki/gateway.key
 
-    dc --profile gateway up -d --build
+    docker image inspect seafgw:latest >/dev/null 2>&1 || dc --profile gateway build seafgw
+    dc --profile gateway up -d
     cat <<MSG
 
 seafgw demo is running.
