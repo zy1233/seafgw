@@ -1,0 +1,236 @@
+use crate::context::RPCContext;
+use crate::rpcwire::*;
+use crate::transaction_tracker::TransactionTracker;
+use crate::vfs::NFSFileSystem;
+use anyhow;
+use async_trait::async_trait;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use std::{io, net::IpAddr};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info};
+
+/// A NFS Tcp Connection Handler
+pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
+    listener: TcpListener,
+    port: u16,
+    arcfs: Arc<T>,
+    mount_signal: Option<mpsc::Sender<bool>>,
+    export_name: Arc<String>,
+    transaction_tracker: Arc<TransactionTracker>,
+    peer_filter: Option<PeerFilter>,
+}
+
+/// Decides whether a client may connect (seafgw change).
+pub type PeerFilter = Arc<dyn Fn(&SocketAddr) -> bool + Send + Sync>;
+
+pub fn generate_host_ip(hostnum: u16) -> String {
+    format!(
+        "127.88.{}.{}",
+        ((hostnum >> 8) & 0xFF) as u8,
+        (hostnum & 0xFF) as u8
+    )
+}
+
+/// processes an established socket
+async fn process_socket(
+    mut socket: tokio::net::TcpStream,
+    context: RPCContext,
+    shutdown: CancellationToken,
+) -> Result<(), anyhow::Error> {
+    let (mut message_handler, mut socksend, mut msgrecvchan) = SocketMessageHandler::new(&context);
+    let _ = socket.set_nodelay(true);
+
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = message_handler.read().await {
+                debug!("Message loop broken due to {:?}", e);
+                break;
+            }
+        }
+    });
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                debug!("NFS client handler shutting down");
+                return Ok(());
+            }
+            _ = socket.readable() => {
+                let mut buf = [0; 128000];
+
+                match socket.try_read(&mut buf) {
+                    Ok(0) => {
+                        return Ok(());
+                    }
+                    Ok(n) => {
+                        let _ = socksend.write_all(&buf[..n]).await;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        continue;
+                    }
+                    Err(e) => {
+                        debug!("Message handling closed : {:?}", e);
+                        return Err(e.into());
+                    }
+                }
+
+            },
+            reply = msgrecvchan.recv() => {
+                match reply {
+                    Some(Err(e)) => {
+                        debug!("Message handling closed : {:?}", e);
+                        return Err(e);
+                    }
+                    Some(Ok(msg)) => {
+                        if let Err(e) = write_fragment(&mut socket, &msg).await {
+                            error!("Write error {:?}", e);
+                        }
+                    }
+                    None => {
+                        return Err(anyhow::anyhow!("Unexpected socket context termination"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+pub trait NFSTcp: Send + Sync {
+    /// Gets the true listening port. Useful if the bound port number is 0
+    fn get_listen_port(&self) -> u16;
+
+    /// Gets the true listening IP. Useful on windows when the IP may be random
+    fn get_listen_ip(&self) -> IpAddr;
+
+    /// Sets a mount listener. A "true" signal will be sent on a mount
+    /// and a "false" will be sent on an unmount
+    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>);
+
+    /// Handles incoming connections until shutdown is signaled.
+    async fn handle_with_shutdown(&self, shutdown: CancellationToken) -> io::Result<()>;
+}
+
+impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcpListener<T> {
+    /// Binds to a ipstr of the form [ip address]:port. For instance
+    /// "127.0.0.1:12000". fs is an instance of an implementation
+    /// of NFSFileSystem.
+    pub async fn bind(socket: SocketAddr, fs: T) -> io::Result<NFSTcpListener<T>> {
+        let arcfs: Arc<T> = Arc::new(fs);
+
+        NFSTcpListener::bind_internal(socket, arcfs).await
+    }
+
+    async fn bind_internal(socket: SocketAddr, arcfs: Arc<T>) -> io::Result<NFSTcpListener<T>> {
+        let listener = TcpListener::bind(&socket).await?;
+        info!("Listening on {:?}", &socket);
+
+        let port = match listener.local_addr().unwrap() {
+            SocketAddr::V4(s) => s.port(),
+            SocketAddr::V6(s) => s.port(),
+        };
+        Ok(NFSTcpListener {
+            listener,
+            port,
+            arcfs,
+            mount_signal: None,
+            export_name: Arc::from("/".to_string()),
+            transaction_tracker: Arc::new(TransactionTracker::new(Duration::from_secs(60))),
+            peer_filter: None,
+        })
+    }
+
+    /// Sets a filter that is called for every new connection. A connection
+    /// whose peer address the filter rejects is closed at once (seafgw
+    /// change).
+    pub fn set_peer_filter(&mut self, filter: PeerFilter) {
+        self.peer_filter = Some(filter);
+    }
+
+    /// Sets an optional NFS export name.
+    ///
+    /// - `export_name`: The desired export name without slashes.
+    ///
+    /// Example: Name `foo` results in the export path `/foo`.
+    /// Default path is `/` if not set.
+    pub fn with_export_name<S: AsRef<str>>(&mut self, export_name: S) {
+        self.export_name = Arc::new(format!(
+            "/{}",
+            export_name
+                .as_ref()
+                .trim_end_matches('/')
+                .trim_start_matches('/')
+        ))
+    }
+}
+
+#[async_trait]
+impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
+    /// Gets the true listening port. Useful if the bound port number is 0
+    fn get_listen_port(&self) -> u16 {
+        let addr = self.listener.local_addr().unwrap();
+        addr.port()
+    }
+
+    fn get_listen_ip(&self) -> IpAddr {
+        let addr = self.listener.local_addr().unwrap();
+        addr.ip()
+    }
+
+    /// Sets a mount listener. A "true" signal will be sent on a mount
+    /// and a "false" will be sent on an unmount
+    fn set_mount_listener(&mut self, signal: mpsc::Sender<bool>) {
+        self.mount_signal = Some(signal);
+    }
+
+    /// Handles incoming connections until shutdown is signaled.
+    async fn handle_with_shutdown(&self, shutdown: CancellationToken) -> io::Result<()> {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!("NFS TCP server shutting down on {}", self.listener.local_addr().unwrap());
+                    break;
+                }
+                result = self.listener.accept() => {
+                    let (socket, peer) = match result {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // A failed accept (for example EMFILE) must not
+                            // stop the server (seafgw change).
+                            error!("accept: {:?}", e);
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    if let Some(f) = &self.peer_filter {
+                        if !f(&peer) {
+                            info!("Refusing connection from {}", peer);
+                            continue;
+                        }
+                    }
+                    let context = RPCContext {
+                        local_port: self.port,
+                        client_addr: peer.to_string(),
+                        auth: crate::rpc::auth_unix::default(),
+                        vfs: self.arcfs.clone(),
+                        mount_signal: self.mount_signal.clone(),
+                        export_name: self.export_name.clone(),
+                        transaction_tracker: self.transaction_tracker.clone(),
+                    };
+                    info!("Accepting connection from {}", context.client_addr);
+                    debug!("Accepting socket {:?} {:?}", socket, context);
+                    let client_shutdown = shutdown.child_token();
+                    tokio::spawn(async move {
+                        let _ = process_socket(socket, context, client_shutdown).await;
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
