@@ -351,7 +351,10 @@ impl Library {
 
     pub fn stat(&self, path: &str) -> Result<Stat> {
         if split_path(path).is_empty() {
-            let mtime = self.st.lock().head.ctime;
+            // A local change sets the root node's mtime before the change is
+            // committed, so that clients see the directory change at once.
+            let st = self.st.lock();
+            let mtime = st.head.ctime.max(st.tree.root.mtime);
             return Ok(Stat { kind: Kind::Dir, size: 0, mtime, locked: false });
         }
         let node = self.with_tree(|st, src| match st.tree.get(path, src)? {
