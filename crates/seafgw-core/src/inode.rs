@@ -59,6 +59,15 @@ impl InodeTable {
         Ok(ino)
     }
 
+    /// Inode number of `path` if it has one; allocates nothing.
+    pub fn lookup(&self, path: &str) -> Result<Option<u64>> {
+        let db = self.db.lock();
+        Ok(db
+            .query_row("SELECT ino FROM inodes WHERE path = ?1", params![path], |r| r.get::<_, i64>(0))
+            .optional()?
+            .map(|i| i as u64))
+    }
+
     pub fn path(&self, ino: u64) -> Result<Option<String>> {
         if let Some(p) = self.cache.lock().get(&ino) {
             return Ok(Some(p.clone()));

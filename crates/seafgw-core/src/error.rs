@@ -26,6 +26,8 @@ pub enum Error {
     NoQuota,
     #[error("invalid argument: {0}")]
     Invalid(String),
+    #[error("name too long")]
+    NameTooLong,
     #[error("token rejected by server")]
     Unauthorized,
     #[error("object format: {0}")]
@@ -59,6 +61,7 @@ impl Error {
             Error::Locked => libc::ETXTBSY,
             Error::NoQuota => libc::EDQUOT,
             Error::Invalid(_) => libc::EINVAL,
+            Error::NameTooLong => libc::ENAMETOOLONG,
             Error::Io(e) => e.raw_os_error().unwrap_or(libc::EIO),
             _ => libc::EIO,
         }

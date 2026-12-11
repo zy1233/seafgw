@@ -57,7 +57,7 @@ fn unix_user(name: &str) -> Result<(u32, u32)> {
     }
 }
 
-fn is_mountpoint(p: &Path) -> bool {
+pub(crate) fn is_mountpoint(p: &Path) -> bool {
     match (std::fs::metadata(p), p.parent().map(std::fs::metadata)) {
         (Ok(a), Some(Ok(b))) => a.dev() != b.dev(),
         // A dead FUSE mount gives ENOTCONN.

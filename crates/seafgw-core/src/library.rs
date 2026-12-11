@@ -91,6 +91,9 @@ pub struct Stat {
 /// An open, writable copy of one file. All write handles of one path share
 /// it; it becomes a staged version when the last handle closes.
 pub struct Writer {
+    /// Current path in the library. `None` after the file was removed or
+    /// replaced by a rename: then the content goes nowhere on close.
+    path: Mutex<Option<String>>,
     file: Mutex<File>,
     tmp: PathBuf,
     size: AtomicU64,
@@ -683,6 +686,7 @@ impl Library {
         };
         let file = File::options().read(true).write(true).open(&tmp)?;
         let w = Arc::new(Writer {
+            path: Mutex::new(Some(path.to_string())),
             file: Mutex::new(file),
             tmp,
             size: AtomicU64::new(size),
@@ -703,29 +707,57 @@ impl Library {
         Ok(w)
     }
 
-    /// Makes the writer's content the new version of `path` in the tree.
-    fn publish(&self, path: &str, w: &Writer, keep_open: bool) -> Result<()> {
+    /// Makes the writer's content the new version of its file in the tree.
+    ///
+    /// `closing`: the last handle closed. Then the temporary file becomes
+    /// the staged version and the writer leaves the map, in one step under
+    /// the tree lock, so that a rename or an open in between cannot lose
+    /// data. If another handle opened the writer again meanwhile, nothing
+    /// happens; that handle publishes later.
+    fn publish(&self, w: &Arc<Writer>, closing: bool) -> Result<()> {
         let staged_path = self.new_tmp();
-        if keep_open {
+        if !closing {
             let f = w.file.lock();
             let mut src = f.try_clone()?;
             src.seek(SeekFrom::Start(0))?;
             let mut dst = File::create(&staged_path)?;
             std::io::copy(&mut (&mut src).take(w.size()), &mut dst)?;
             dst.sync_all()?;
-        } else {
-            let f = w.file.lock();
-            f.sync_all()?;
-            fs::rename(&w.tmp, &staged_path)?;
         }
-        w.dirty.store(false, Ordering::Relaxed);
-        let staged = Arc::new(Staged { path: staged_path, size: w.size() });
-        let (dir, name) = parent_and_name(path);
         let mtime = now_secs();
         let user = self.cfg.user.clone();
+        let mut staged_tmp = Some(staged_path);
         let r = self.with_tree(|st, src| {
-            let staged = staged.clone();
-            let name = name.clone();
+            // Path under the tree lock: rename changes it under this lock.
+            let Some(path) = w.path.lock().clone() else {
+                if closing {
+                    let _ = fs::remove_file(&w.tmp);
+                }
+                return Ok(Ok(()));
+            };
+            let (dir, name) = parent_and_name(&path);
+            // Load the parent first: after this point nothing needs a fetch,
+            // so the side effects below run once.
+            if let Err(e) = st.tree.dir(&dir, src)? {
+                return Ok(Err(e));
+            }
+            if closing {
+                let mut ws = self.writers.lock();
+                if w.refs.load(Ordering::Acquire) > 0 {
+                    return Ok(Ok(()));
+                }
+                if ws.get(&path).map(|x| Arc::ptr_eq(x, w)).unwrap_or(false) {
+                    ws.remove(&path);
+                }
+                drop(ws);
+                let f = w.file.lock();
+                let moved = f.sync_all().and_then(|_| fs::rename(&w.tmp, staged_tmp.as_ref().unwrap()));
+                if let Err(e) = moved {
+                    return Ok(Err(e.into()));
+                }
+            }
+            w.dirty.store(false, Ordering::Relaxed);
+            let staged = Arc::new(Staged { path: staged_tmp.take().unwrap(), size: w.size() });
             let user = user.clone();
             let r = st.tree.modify_dir(&dir, src, mtime, move |children| match children.get_mut(&name) {
                 Some(Node::File(f)) => {
@@ -743,6 +775,9 @@ impl Library {
             }
             Ok(r)
         });
+        if let Some(p) = staged_tmp {
+            let _ = fs::remove_file(p);
+        }
         match r {
             Ok(()) | Err(Error::NotFound) | Err(Error::NotDir) => Ok(()),
             Err(e) => Err(e),
@@ -751,36 +786,53 @@ impl Library {
 
     /// Closes one write handle. The last close publishes the content.
     pub fn release_writer(&self, path: &str, w: &Arc<Writer>) -> Result<()> {
-        let path = self.writer_path(w).unwrap_or_else(|| path.to_string());
+        let lock_path = w.path.lock().clone().unwrap_or_else(|| path.to_string());
         if w.refs.fetch_sub(1, Ordering::AcqRel) > 1 {
-            self.release_lock(&path, false);
+            self.release_lock(&lock_path, false);
             return Ok(());
         }
-        {
+        let dirty = w.dirty.load(Ordering::Relaxed);
+        let r = if dirty {
+            self.publish(w, true)
+        } else {
             let mut ws = self.writers.lock();
-            if ws.get(&path).map(|x| Arc::ptr_eq(x, w)).unwrap_or(false) {
-                ws.remove(&path);
+            if w.refs.load(Ordering::Acquire) == 0 {
+                if let Some(p) = w.path.lock().clone() {
+                    if ws.get(&p).map(|x| Arc::ptr_eq(x, w)).unwrap_or(false) {
+                        ws.remove(&p);
+                    }
+                }
+                let _ = fs::remove_file(&w.tmp);
+            }
+            Ok(())
+        };
+        if r.is_err() {
+            // Keep nothing half done: drop the writer.
+            let mut ws = self.writers.lock();
+            if let Some(p) = w.path.lock().clone() {
+                if ws.get(&p).map(|x| Arc::ptr_eq(x, w)).unwrap_or(false) && w.refs.load(Ordering::Acquire) == 0 {
+                    ws.remove(&p);
+                }
             }
         }
-        let dirty = w.dirty.load(Ordering::Relaxed);
-        let r = if dirty { self.publish(&path, w, false) } else { Ok(()) };
-        if !dirty || r.is_err() {
-            let _ = fs::remove_file(&w.tmp);
-        }
-        self.release_lock(&path, dirty);
+        let cur = w.path.lock().clone();
+        self.release_lock(cur.as_deref().unwrap_or(&lock_path), dirty && cur.is_some());
         r
     }
 
-    fn writer_path(&self, w: &Arc<Writer>) -> Option<String> {
-        self.writers.lock().iter().find(|(_, x)| Arc::ptr_eq(x, w)).map(|(p, _)| p.clone())
+    /// Detaches the writer of `path`: its content is dropped on close.
+    fn detach_writer(ws: &mut HashMap<String, Arc<Writer>>, path: &str) {
+        if let Some(w) = ws.remove(path) {
+            *w.path.lock() = None;
+        }
     }
 
     /// Publishes the current content of an open writer and waits until it
     /// is committed.
-    pub fn fsync(&self, path: &str, w: &Arc<Writer>) -> Result<()> {
-        let path = self.writer_path(w).unwrap_or_else(|| path.to_string());
-        if w.dirty.load(Ordering::Relaxed) {
-            self.publish(&path, w, true)?;
+    pub fn fsync(&self, _path: &str, w: &Arc<Writer>) -> Result<()> {
+        let cur = w.path.lock().clone();
+        if cur.is_some() && w.dirty.load(Ordering::Relaxed) {
+            self.publish(w, false)?;
         }
         self.sync_all()
     }
@@ -888,6 +940,9 @@ impl Library {
             })?;
             if r.is_ok() {
                 self.note_change(st);
+                if !dir {
+                    Self::detach_writer(&mut self.writers.lock(), path);
+                }
             }
             Ok(r)
         })
@@ -966,13 +1021,22 @@ impl Library {
             })?;
             if r.is_ok() {
                 self.note_change(st);
-                // Writers and locks follow the path.
+                // Writers follow the path; a writer of a replaced file
+                // is detached.
                 let mut ws = self.writers.lock();
-                let moved: Vec<String> =
-                    ws.keys().filter(|p| *p == from || p.starts_with(&format!("{from}/"))).cloned().collect();
-                for p in moved {
-                    let w = ws.remove(&p).unwrap();
-                    ws.insert(format!("{to}{}", &p[from.len()..]), w);
+                let moved: Vec<(String, Arc<Writer>)> = ws
+                    .iter()
+                    .filter(|(p, _)| *p == from || p.starts_with(&format!("{from}/")))
+                    .map(|(p, w)| (p.clone(), w.clone()))
+                    .collect();
+                for (p, _) in &moved {
+                    ws.remove(p);
+                }
+                Self::detach_writer(&mut ws, to);
+                for (p, w) in moved {
+                    let np = format!("{to}{}", &p[from.len()..]);
+                    *w.path.lock() = Some(np.clone());
+                    ws.insert(np, w);
                 }
             }
             Ok(r)
@@ -1413,7 +1477,10 @@ fn describe(names: &[String]) -> String {
 
 /// Seafile does not accept these names (see `should_ignore_on_checkout`).
 pub fn check_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.len() > 255 || name.contains('/') {
+    if name.len() > 255 {
+        return Err(Error::NameTooLong);
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(Error::Invalid(format!("bad name {name:?}")));
     }
     Ok(())

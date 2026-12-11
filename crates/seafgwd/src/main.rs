@@ -118,6 +118,17 @@ fn mount_one(server: String, user: String, cache: Option<PathBuf>, allow_other: 
     let mc = seafgw_fuse::MountConfig { uid, gid, allow_other, threads: 8, fsname: format!("seafgw:{user}") };
     let session = seafgw_fuse::spawn_mount(fs.clone(), &mp, &mc).context("mount")?;
     info!(path = %mp.display(), "mounted; stop with Ctrl-C");
+    // Stop also when someone unmounts the directory (fusermount3 -u).
+    let watch = mp.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if !gateway::is_mountpoint(&watch) {
+            info!("unmounted from outside");
+            // SAFETY: sends SIGTERM to this process; main waits for it.
+            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+            return;
+        }
+    });
     wait();
     info!("committing and unmounting");
     fs.shutdown();

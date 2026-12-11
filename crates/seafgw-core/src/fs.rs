@@ -68,6 +68,9 @@ pub struct SeafFs {
     libs: Mutex<HashMap<String, Arc<Library>>>,
     opening: Mutex<()>,
     handles: Mutex<HashMap<u64, Handle>>,
+    /// Last attributes of removed or replaced files, for handles that are
+    /// still open (POSIX: an unlinked open file stays usable).
+    orphans: Mutex<HashMap<u64, Attr>>,
     next_fh: AtomicU64,
     quota: Mutex<Option<(Instant, u64, u64)>>,
 }
@@ -143,6 +146,7 @@ impl SeafFs {
             libs: Mutex::new(HashMap::new()),
             opening: Mutex::new(()),
             handles: Mutex::new(HashMap::new()),
+            orphans: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             quota: Mutex::new(None),
         })
@@ -221,14 +225,51 @@ impl SeafFs {
     }
 
     pub fn getattr(&self, ino: u64) -> Result<Attr> {
+        self.getattr_fh(ino, None)
+    }
+
+    /// Attributes of `ino`; with an open handle, also of a removed file.
+    pub fn getattr_fh(&self, ino: u64, fh: Option<u64>) -> Result<Attr> {
         if ino == ROOT_INO {
             return Ok(self.root_attr());
         }
-        let ip = self.path_of(ino)?;
-        let loc = parse_internal(&ip).ok_or(Error::NotFound)?;
-        let lib = self.library(&loc.repo)?;
-        let st = lib.stat(&loc.path)?;
-        self.attr_of(&ip, &st, lib.writable())
+        let r = (|| {
+            let ip = self.path_of(ino)?;
+            let loc = parse_internal(&ip).ok_or(Error::NotFound)?;
+            let lib = self.library(&loc.repo)?;
+            let st = lib.stat(&loc.path)?;
+            self.attr_of(&ip, &st, lib.writable())
+        })();
+        let mut a = match r {
+            Err(Error::NotFound) => self.orphans.lock().get(&ino).cloned().ok_or(Error::NotFound)?,
+            r => r?,
+        };
+        if let Some(fh) = fh {
+            if let Some(Handle::Write { w, .. }) = self.handles.lock().get(&fh) {
+                if a.ino == ino {
+                    a.size = w.size();
+                }
+            }
+        }
+        Ok(a)
+    }
+
+    /// Keeps the attributes of a file that is about to disappear.
+    fn keep_orphan(&self, ipath: &str) {
+        let Ok(Some(ino)) = self.inodes.lookup(ipath) else { return };
+        let Some(loc) = parse_internal(ipath) else { return };
+        let Ok(lib) = self.library(&loc.repo) else { return };
+        let Ok(st) = lib.stat(&loc.path) else { return };
+        if st.kind != Kind::File {
+            return;
+        }
+        if let Ok(a) = self.attr_of(ipath, &st, lib.writable()) {
+            let mut o = self.orphans.lock();
+            if o.len() >= 4096 {
+                o.clear();
+            }
+            o.insert(ino, a);
+        }
     }
 
     pub fn lookup(&self, parent: u64, name: &str) -> Result<Attr> {
@@ -378,8 +419,12 @@ impl SeafFs {
     fn remove(&self, parent: u64, name: &str, dir: bool) -> Result<()> {
         let (lib, loc) = self.loc_of(parent)?;
         let path = join_path(&loc.path, name);
+        let ip = format!("/{}{}", loc.repo, path);
+        if !dir {
+            self.keep_orphan(&ip);
+        }
         lib.remove(&path, dir)?;
-        self.inodes.remove(&format!("/{}{}", loc.repo, path))?;
+        self.inodes.remove(&ip)?;
         Ok(())
     }
 
@@ -391,8 +436,10 @@ impl SeafFs {
         }
         let fp = join_path(&from.path, name);
         let tp = join_path(&to.path, new_name);
+        let tip = format!("/{}{}", to.repo, tp);
+        self.keep_orphan(&tip);
         lib.rename(&fp, &tp)?;
-        self.inodes.rename(&format!("/{}{}", from.repo, fp), &format!("/{}{}", to.repo, tp))?;
+        self.inodes.rename(&format!("/{}{}", from.repo, fp), &tip)?;
         Ok(())
     }
 

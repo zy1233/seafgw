@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     KernelConfig, LockOwner, MountOption, OpenAccMode, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, SessionACL, TimeOrNow,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyIoctl, ReplyStatfs, ReplyStatx, ReplyWrite, ReplyXattr, Request, IoctlFlags, StatxMask, SessionACL, TimeOrNow,
     WriteFlags,
 };
 pub use fuser::BackgroundSession;
@@ -113,8 +113,8 @@ impl Filesystem for SeafFuse {
         reply.entry(&TTL, &self.attr(&a), Generation(0));
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let a = tryr!(reply, self.fs.getattr(ino.0));
+    fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let a = tryr!(reply, self.fs.getattr_fh(ino.0, fh.map(|f| f.0)));
         reply.attr(&TTL, &self.attr(&a));
     }
 
@@ -272,6 +272,34 @@ impl Filesystem for SeafFuse {
             }
         }
         reply.ok();
+    }
+
+    // The kernel falls back to getattr.
+    fn statx(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _flags: u32,
+        _mask: StatxMask,
+        reply: ReplyStatx,
+    ) {
+        reply.error(Errno::ENOSYS);
+    }
+
+    // No ioctls (programs ask for terminal settings on every file).
+    fn ioctl(
+        &self,
+        _req: &Request,
+        _ino: INodeNo,
+        _fh: FileHandle,
+        _flags: IoctlFlags,
+        _cmd: u32,
+        _in_data: &[u8],
+        _out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        reply.error(Errno::ENOTTY);
     }
 
     // Seafile keeps no extended attributes. Answer without the default
