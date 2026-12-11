@@ -1,4 +1,5 @@
-//! Per-user sessions: one SeafFs and one FUSE mount per SMB user.
+//! Per-user sessions: one SeafFs per gateway user, shared by the SMB share
+//! (through a FUSE mount) and the NFS export.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -20,11 +21,16 @@ use tracing::{info, warn};
 use crate::config::{Config, LockMode};
 use crate::token::TokenProvider;
 
+struct Mount {
+    session: seafgw_fuse::BackgroundSession,
+    path: PathBuf,
+}
+
 struct Session {
     email: String,
     fs: Arc<SeafFs>,
-    mount: seafgw_fuse::BackgroundSession,
-    mountpoint: PathBuf,
+    /// The FUSE mount for Samba, when SMB uses this session.
+    mount: Option<Mount>,
 }
 
 pub struct Gateway {
@@ -106,6 +112,53 @@ impl Gateway {
         }
     }
 
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Directory name of a user (cache and mount point).
+    pub fn dir_name(user: &str) -> String {
+        user.replace('\\', "+")
+    }
+
+    /// The Seafile session of `user` (a gateway user name), opened if
+    /// needed. The caller holds the user's lock.
+    fn session_locked(&self, user: &str) -> Result<Arc<SeafFs>> {
+        if let Some(s) = self.sessions.lock().get(user) {
+            return Ok(s.fs.clone());
+        }
+        let email = self.cfg.seafile_user(user)?;
+        let grant = self.tokens.token(&email)?;
+        let api = ApiClient::new(http_client(), &self.cfg.server.url, &grant.token);
+        let fs = Arc::new(SeafFs::new(self.fs_config(&Self::dir_name(user)), api).context("open Seafile session")?);
+        let expected = grant.username.as_deref().unwrap_or(&email);
+        if fs.user() != expected {
+            warn!(%email, %expected, got = %fs.user(), "token belongs to another account");
+            bail!("token for {email} belongs to {}", fs.user());
+        }
+        info!(%user, %email, "session opened");
+        self.sessions.lock().insert(user.to_string(), Session { email, fs: fs.clone(), mount: None });
+        Ok(fs)
+    }
+
+    /// The session of `user` if it is open.
+    pub fn session_if_open(&self, user: &str) -> Option<Arc<SeafFs>> {
+        self.sessions.lock().get(user).map(|s| s.fs.clone())
+    }
+
+    /// The Seafile session of `user`, without a mount (NFS).
+    pub fn session(&self, user: &str) -> Result<Arc<SeafFs>> {
+        if !valid_user_name(user) {
+            bail!("bad user name");
+        }
+        if let Some(s) = self.sessions.lock().get(user) {
+            return Ok(s.fs.clone());
+        }
+        let lock = self.user_lock(user);
+        let _g = lock.lock();
+        self.session_locked(user)
+    }
+
     /// Mounts the libraries of `smb_user` (once) and returns the mount path.
     pub fn ensure_mount(&self, smb_user: &str) -> Result<PathBuf> {
         if !valid_user_name(smb_user) {
@@ -113,28 +166,24 @@ impl Gateway {
         }
         let lock = self.user_lock(smb_user);
         let _g = lock.lock();
-        let dir_name = smb_user.replace('\\', "+");
+        let dir_name = Self::dir_name(smb_user);
         let mountpoint = self.cfg.gateway.mount_root.join(&dir_name);
-        if let Some(s) = self.sessions.lock().get(smb_user) {
-            if is_mountpoint(&s.mountpoint) {
-                return Ok(s.mountpoint.clone());
+        let dead = {
+            let mut m = self.sessions.lock();
+            match m.get_mut(smb_user).and_then(|s| s.mount.take()) {
+                Some(mt) if is_mountpoint(&mt.path) => {
+                    let p = mt.path.clone();
+                    m.get_mut(smb_user).unwrap().mount = Some(mt);
+                    return Ok(p);
+                }
+                other => other,
             }
-        }
-        // A session whose mount is gone (unmounted from outside).
-        if let Some(old) = self.sessions.lock().remove(smb_user) {
-            old.fs.shutdown();
-            drop(old.mount);
-        }
-        let email = self.cfg.seafile_user(smb_user)?;
+        };
+        // A mount that is gone (unmounted from outside); the session stays.
+        drop(dead);
         let (uid, gid) = unix_user(&dir_name.replace('+', "\\")).or_else(|_| unix_user(smb_user))?;
-        let grant = self.tokens.token(&email)?;
-        let api = ApiClient::new(http_client(), &self.cfg.server.url, &grant.token);
-        let fs = Arc::new(SeafFs::new(self.fs_config(&dir_name), api).context("open Seafile session")?);
-        let expected = grant.username.as_deref().unwrap_or(&email);
-        if fs.user() != expected {
-            warn!(%email, %expected, got = %fs.user(), "token belongs to another account");
-            bail!("token for {email} belongs to {}", fs.user());
-        }
+        let fs = self.session_locked(smb_user)?;
+        let email = self.sessions.lock().get(smb_user).map(|s| s.email.clone()).unwrap_or_default();
 
         std::fs::create_dir_all(&self.cfg.gateway.mount_root)?;
         if is_mountpoint(&mountpoint) {
@@ -156,10 +205,10 @@ impl Gateway {
         };
         let mount = seafgw_fuse::spawn_mount(fs.clone(), &mountpoint, &mc).context("FUSE mount")?;
         info!(user = %smb_user, %email, path = %mountpoint.display(), "mounted");
-        self.sessions.lock().insert(
-            smb_user.to_string(),
-            Session { email, fs, mount, mountpoint: mountpoint.clone() },
-        );
+        match self.sessions.lock().get_mut(smb_user) {
+            Some(s) => s.mount = Some(Mount { session: mount, path: mountpoint.clone() }),
+            None => bail!("session ended while mounting"),
+        }
         Ok(mountpoint)
     }
 
@@ -175,15 +224,25 @@ impl Gateway {
         } else {
             s.fs.abort();
         }
-        let mp = s.mountpoint.clone();
-        if let Err(e) = s.mount.umount_and_join() {
-            warn!(path = %mp.display(), "unmount: {e}; detaching");
-            lazy_unmount(&mp);
+        if let Some(m) = s.mount {
+            let mp = m.path.clone();
+            if let Err(e) = m.session.umount_and_join() {
+                warn!(path = %mp.display(), "unmount: {e}; detaching");
+                lazy_unmount(&mp);
+            }
         }
     }
 
-    pub fn list(&self) -> Vec<(String, String, PathBuf)> {
-        self.sessions.lock().iter().map(|(u, s)| (u.clone(), s.email.clone(), s.mountpoint.clone())).collect()
+    /// (user, Seafile account, mount path or "-").
+    pub fn list(&self) -> Vec<(String, String, String)> {
+        self.sessions
+            .lock()
+            .iter()
+            .map(|(u, s)| {
+                let p = s.mount.as_ref().map(|m| m.path.display().to_string()).unwrap_or_else(|| "-".into());
+                (u.clone(), s.email.clone(), p)
+            })
+            .collect()
     }
 
     /// Ends sessions whose token stopped working (device removed on the web).

@@ -19,6 +19,8 @@ pub struct Config {
     pub commit: Commit,
     #[serde(default)]
     pub locks: Locks,
+    #[serde(default)]
+    pub nfs: Nfs,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -127,6 +129,88 @@ pub struct Locks {
     pub mode: LockMode,
 }
 
+/// NFSv3 export. NFSv3 trusts the uid that the client sends, so use it
+/// only in a trusted network and list the client networks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Nfs {
+    pub enabled: bool,
+    pub listen: String,
+    /// Mount path, for example `/seafile` (`mount gw:/seafile /mnt`).
+    pub export: String,
+    /// Client networks (CIDR) that may connect. Required when enabled.
+    pub allowed_networks: Vec<String>,
+    /// Accept only clients that use a source port below 1024 (only root
+    /// on the client can do that).
+    pub require_privileged_port: bool,
+    /// Close a file after this many ms without writes.
+    pub write_idle_ms: u64,
+    /// Explicit uid -> user name. Other uids are looked up in the system
+    /// user database (local accounts, LDAP through NSS). The user name then
+    /// maps to a Seafile account like an SMB user name.
+    pub uid_map: HashMap<String, String>,
+}
+
+impl Default for Nfs {
+    fn default() -> Self {
+        Nfs {
+            enabled: false,
+            listen: "0.0.0.0:2049".into(),
+            export: "/seafile".into(),
+            allowed_networks: Vec::new(),
+            require_privileged_port: true,
+            write_idle_ms: 1000,
+            uid_map: HashMap::new(),
+        }
+    }
+}
+
+/// An IP network in CIDR form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cidr {
+    addr: std::net::IpAddr,
+    bits: u8,
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Result<Cidr> {
+        let (a, b) = match s.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (s, None),
+        };
+        let addr: std::net::IpAddr = a.trim().parse().with_context(|| format!("bad address in {s}"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let bits = match b {
+            Some(b) => b.trim().parse::<u8>().with_context(|| format!("bad prefix in {s}"))?,
+            None => max,
+        };
+        if bits > max {
+            bail!("bad prefix in {s}");
+        }
+        Ok(Cidr { addr, bits })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        // An IPv4 client on an IPv6 socket shows as ::ffff:a.b.c.d.
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            v4 => v4,
+        };
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = if self.bits == 0 { 0 } else { u32::MAX << (32 - self.bits) };
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = if self.bits == 0 { 0 } else { u128::MAX << (128 - self.bits) };
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -134,7 +218,27 @@ impl Config {
         if c.gateway.name.is_empty() || c.gateway.name.len() > 30 {
             bail!("gateway.name must have 1 to 30 characters");
         }
+        if c.nfs.enabled {
+            if c.nfs.allowed_networks.is_empty() {
+                bail!("nfs.allowed_networks is empty: list the client networks (NFSv3 trusts the client)");
+            }
+            c.nfs_networks()?;
+            c.nfs_uid_map()?;
+            c.nfs.listen.parse::<std::net::SocketAddr>().context("nfs.listen")?;
+        }
         Ok(c)
+    }
+
+    pub fn nfs_networks(&self) -> Result<Vec<Cidr>> {
+        self.nfs.allowed_networks.iter().map(|n| Cidr::parse(n)).collect()
+    }
+
+    pub fn nfs_uid_map(&self) -> Result<HashMap<u32, String>> {
+        self.nfs
+            .uid_map
+            .iter()
+            .map(|(k, v)| Ok((k.parse::<u32>().with_context(|| format!("nfs.uid_map: bad uid {k}"))?, v.clone())))
+            .collect()
     }
 
     /// Seafile account for an SMB user name.
@@ -184,5 +288,18 @@ mod tests {
         assert_eq!(c.seafile_user("CORP\\zhang").unwrap(), "zhang@example.com");
         assert_eq!(c.seafile_user("boss").unwrap(), "ceo@example.org");
         assert!(matches!(c.token, Token::Delegated { ref endpoint, .. } if endpoint == "/api/v2.1/seafgw/user-token/"));
+        assert!(!c.nfs.enabled);
+    }
+
+    #[test]
+    fn cidr() {
+        let n = Cidr::parse("10.1.0.0/16").unwrap();
+        assert!(n.contains("10.1.2.3".parse().unwrap()));
+        assert!(n.contains("::ffff:10.1.2.3".parse().unwrap()));
+        assert!(!n.contains("10.2.0.1".parse().unwrap()));
+        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
+        assert!(Cidr::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(Cidr::parse("10.0.0.1").unwrap().contains("10.0.0.1".parse().unwrap()));
+        assert!(Cidr::parse("10.0.0.0/33").is_err());
     }
 }
