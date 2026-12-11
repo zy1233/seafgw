@@ -46,6 +46,12 @@ poll_ms = 5000
 # auto: use Seafile file locks when the server is Seafile Pro.
 mode = "auto"
 
+[vfs]
+# Socket for the Samba VFS module vfs_seafile (SMB without FUSE). Only
+# root (smbd) can connect.
+enabled = true
+socket = "/run/seafgw/vfs.sock"
+
 [nfs]
 # NFSv3 export: /seafile/<user>/<library>/... Mount it once per client:
 #   mount -t nfs -o vers=3,nolock gw:/seafile /mnt/seafile

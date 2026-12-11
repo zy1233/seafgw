@@ -16,12 +16,16 @@ services:
       # NFS ([nfs] enabled = true). Docker's port proxy hides the client
       # port: set require_privileged_port = false, or use host networking.
       # - "2049:2049"
-    devices:
-      - /dev/fuse
-    cap_add:
-      - SYS_ADMIN
-    security_opt:
-      - apparmor:unconfined
+    environment:
+      # vfs: Samba VFS module (default). fuse: FUSE mount per user (M2).
+      SEAFGW_SMB_BACKEND: vfs
+    # Only for SEAFGW_SMB_BACKEND=fuse:
+    # devices:
+    #   - /dev/fuse
+    # cap_add:
+    #   - SYS_ADMIN
+    # security_opt:
+    #   - apparmor:unconfined
     volumes:
       - ./config:/etc/seafgw:ro
       - seafgw-cache:/var/lib/seafgw

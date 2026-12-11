@@ -78,6 +78,9 @@ services:
     ports:
       - "${SEAFGW_DEMO_SMB_PORT:-1445}:445"
       - "${SEAFGW_DEMO_NFS_PORT:-12049}:2049"
+    environment:
+      SEAFGW_SMB_BACKEND: ${SEAFGW_SMB_BACKEND:-vfs}
+    # FUSE is only used with SEAFGW_SMB_BACKEND=fuse.
     devices:
       - /dev/fuse
     cap_add:
