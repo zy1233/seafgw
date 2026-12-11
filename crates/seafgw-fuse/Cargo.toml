@@ -1,0 +1,13 @@
+[package]
+name = "seafgw-fuse"
+description = "FUSE adapter for libseafgw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+seafgw-core.workspace = true
+fuser = { version = "0.19", default-features = false }
+libc.workspace = true
+tracing.workspace = true

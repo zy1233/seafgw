@@ -176,6 +176,7 @@ pub struct Library {
     block_maps: Mutex<HashMap<String, Arc<Vec<u64>>>>,
     prefetching: Mutex<HashSet<String>>,
     shutdown: AtomicBool,
+    abort: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -247,6 +248,7 @@ impl Library {
             block_maps: Mutex::new(HashMap::new()),
             prefetching: Mutex::new(HashSet::new()),
             shutdown: AtomicBool::new(false),
+            abort: AtomicBool::new(false),
             worker: Mutex::new(None),
         });
         lib.release_stale_locks();
@@ -1025,6 +1027,16 @@ impl Library {
         }
     }
 
+    /// Stops the worker without committing (for example, after the token
+    /// was revoked). Changes that are not committed are lost.
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
+        if self.st.lock().tree.is_dirty() {
+            warn!(repo = %self.id, "stopping with changes that are not committed");
+        }
+        self.shutdown();
+    }
+
     fn worker_loop(self: Arc<Self>) {
         let mut last_poll = Instant::now();
         let mut backoff = Duration::from_secs(0);
@@ -1037,7 +1049,7 @@ impl Library {
                     let now = Instant::now();
                     let stopping = self.shutdown.load(Ordering::Relaxed);
                     let dirty = st.tree.is_dirty();
-                    if stopping && (!dirty || backoff >= Duration::from_secs(30)) {
+                    if stopping && (!dirty || backoff >= Duration::from_secs(30) || self.abort.load(Ordering::Relaxed)) {
                         drop(st);
                         self.unlock_committed();
                         return;

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/seafgw-core",
+    "crates/seafgw-fuse",
+    "crates/seafgwd",
 ]
 
 [workspace.package]

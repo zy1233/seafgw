@@ -432,6 +432,20 @@ impl SeafFs {
         }
     }
 
+    /// Checks that the user's token still works. `Err(Unauthorized)` means
+    /// that it was revoked.
+    pub fn check_auth(&self) -> Result<()> {
+        self.api.account_info().map(|_| ())
+    }
+
+    /// Stops all libraries without committing.
+    pub fn abort(&self) {
+        let libs: Vec<Arc<Library>> = self.libs.lock().drain().map(|(_, l)| l).collect();
+        for l in libs {
+            l.abort();
+        }
+    }
+
     /// Path of `ino` as the user sees it (`/<library name>/<path>`), for logs.
     pub fn display_path(&self, ino: u64) -> String {
         let Ok(Some(ip)) = self.inodes.path(ino) else { return format!("<ino {ino}>") };
