@@ -178,7 +178,7 @@ Seafile 的文件 ID 是内容哈希，每次修改都会变，不能当 inode�
 | SMB 2/3 | Samba + 自写 VFS 模块 `vfs_seafile`（C） | smbd 内的模块通过套接字调用 seafgwd | Windows、macOS、Linux 自带 | 高 |
 | NFSv3 | Rust `zerofs_nfsserve` 库（`nfsserve` 的维护分支），进程内 | seafgwd 直接监听 | Linux、macOS 自带 | 中 |
 | NFSv4.1 | nfs-ganesha + 自写 FSAL（C） | ganesha 内的模块通过套接字调用 seafgwd | Linux、macOS | 低 |
-| FUSE | Rust `fuser` 库，进程内 | 网关内部底座：MVP 阶段每个用户一个挂载点，给 Samba 导出；M4 起由 vfs\_seafile 代替 | 不直接对外 | 高（MVP） |
+| FUSE | Rust `fuser` 库，进程内 | 网关内部底座：MVP 阶段每个用户一个挂载点，给 Samba 导出；M4 起默认由 vfs\_seafile 代替，FUSE 仍可选（`SEAFGW_SMB_BACKEND=fuse`） | 不直接对外 | 高（MVP） |
 
 ### SMB：为什么用 Samba VFS 模块
 
@@ -188,6 +188,21 @@ Seafile 的文件 ID 是内容哈希，每次修改都会变，不能当 inode�
 - 不选自写 SMB 服务器：协议太大，安全风险高。
 - 难点：Samba 为每个客户端连接启动一个 smbd 进程。所以 `vfs_seafile` 只做转发，状态全部留在 seafgwd。写入的数据走“文件描述符传递”：seafgwd 打开暂存文件，通过 `SCM_RIGHTS` 把描述符交给 smbd，smbd 直接 `pwrite`，不经过套接字拷贝。
 - MVP 先不写 VFS 模块：每个用户一个 FUSE 挂载点（用该用户的令牌），Samba 的共享路径指向 `/srv/seafgw/%U`，smbd 以该用户身份访问。这样第一版就有按用户鉴权，只是多一层 FUSE。
+
+### Samba VFS 模块 vfs\_seafile（M4）
+
+M4 起网关镜像默认用 `vfs_seafile`（`SEAFGW_SMB_BACKEND=vfs`），容器不再需要 `/dev/fuse` 和 `CAP_SYS_ADMIN`。M2 的 FUSE 方式仍可选（`SEAFGW_SMB_BACKEND=fuse`）。
+
+- **进程关系：** 每个 smbd 进程连接（tree connect）时，模块以 root 身份连到 seafgwd 的 Unix 套接字 `/run/seafgw/vfs.sock`（权限 0600，seafgwd 用 `SO_PEERCRED` 检查对方 uid 为 0），发送 HELLO 和 Samba 已认证的用户名。之后这个连接上的请求都按该用户的会话执行。会话状态、缓存、提交队列都在 seafgwd 里，模块只保存当前目录和一份 2 秒的目录列表缓存。
+- **协议：** 长度前缀的二进制帧（小端）。操作：STAT、LIST、OPEN、CLOSE、MKDIR、UNLINK、RMDIR、RENAME、TRUNCATE、UTIMES、STATFS。格式写在 `crates/seafgwd/src/vfs.rs` 开头。
+- **文件数据不走套接字：** OPEN 的回复带一个文件描述符（`SCM_RIGHTS`）。写打开时是暂存文件（与 FUSE、NFS 共用同一个写入句柄）；读打开时，已在暂存区的文件直接打开，否则 seafgwd 把块缓存里的内容拼成一个临时文件（已删除，只剩描述符）再交出。smbd 用默认 VFS 函数对这个描述符做 `pread`、`pwrite`、异步 IO、字节范围锁，速度与本地磁盘共享相同。
+- **写入跟踪：** 模块拦截 `pwrite`、异步写、`recvfile`、`ftruncate`、`fallocate`，在 CLOSE 时告诉 seafgwd 文件是否被写过。没写过的文件不会产生新版本。客户端在打开期间设的修改时间（SetFileTime）在 CLOSE 时一起发送，seafgwd 在发布后再设置，所以不会被发布时间覆盖。
+- **目录和路径句柄：** 目录、`O_PATH` 打开不需要真实描述符，用 `vfs_fake_fd()` 占位（与 Samba 自带的 `vfs_glusterfs` 做法相同）。`have_proc_fds` 设为 false，Samba 按路径重新打开。
+- **属性：** 设备号固定，inode 用 seafgwd 的稳定 inode，uid/gid 是当前用户。权限位只给属主：可写资料库 `rwx`，只读资料库 `r-x`。Samba 把 `rwx` 映射为完全控制，Windows 用户对自己的文件可以删除、改时间、运行程序。chmod、chown 被忽略。
+- **不支持（与 FUSE 方式相同）：** 扩展属性和备用数据流（`ea support = no`）、NT ACL、DOS 属性（只读、隐藏、系统；归档属性固定为有）、符号链接、硬链接、配额查询。
+- **一个资料库一个共享：** `seafile:path = /资料库/目录` 把共享的根设到某个资料库或目录，默认是资料库列表。
+- **seafgwd 重启：** 模块在下一次请求时自动重连。重启前打开的文件句柄在 seafgwd 一侧已关闭，这些文件里未关闭的写入会丢失；客户端需要重新打开文件。
+- **编译：** 模块必须用与运行时 smbd 完全相同版本的 Samba 源码编译（VFS 接口每个版本都变，Debian/Ubuntu 的私有库还带发行版后缀的符号版本）。镜像的构建阶段用 `apt-get source samba` 取 Ubuntu 打包的同一版本源码，`adapters/samba-vfs/build.sh` 只编译这一个模块；版本不一致时构建失败。
 
 ### NFS
 
@@ -225,7 +240,7 @@ seafgw/
     seafgw-core/       核心库：transport, objects, chunker, cache, inode, overlay, committer, watcher, session, lock
     seafgw-capi/       C ABI 和头文件 seafgw.h（给 C 宿主）
     seafgw-ipc/        seafgwd 与外部模块之间的本机协议（Unix 套接字）
-    seafgw-fuse/       FUSE 适配（网关内部底座，MVP 用）
+    seafgw-fuse/       FUSE 适配（网关内部底座，MVP 用；M4 起可选）
     seafgw-nfs/        NFSv3 适配
     seafgwd/           守护进程：配置、用户会话、代签令牌存储、管理网页
   adapters/            GPL-3.0-or-later
@@ -267,7 +282,7 @@ M0 到 M2 完成后，Windows、macOS、Linux 就能用自带 SMB 读写挂载�
 | 大文件小改动（数据库文件、虚拟机镜像） | 每次关闭都要重新分块和计算哈希 | CDC 只上传变化的块；文档里明确说明不适合这类文件 |
 | 网关写入尚未提交时崩溃 | 丢失最后几秒的改动 | 提交队列和暂存文件落盘，重启后恢复；`fsync` 等待提交成功 |
 | 冲突副本让用户困惑 | 用户不知道哪一份是对的 | Pro 文件锁联动（M2 起）；管理网页列出最近产生的冲突副本 |
-| Samba 多进程模型下 IPC 成为瓶颈 | SMB 吞吐量不足 | 文件描述符传递；读直接打开磁盘缓存文件；MVP 阶段先用 FUSE 底座测量基线 |
+| Samba 多进程模型下 IPC 成为瓶颈 | SMB 吞吐量不足 | 文件描述符传递，数据不经过套接字；M4 实测吞吐量不低于 FUSE 方式（见 README） |
 | macOS Finder 通过 SMB 访问 | Finder 写 `._*`、`.DS_Store` 和扩展属性，产生很多小提交 | Samba 开 `vfs_fruit`，元数据存进备用数据流；忽略 `._*`、`.DS_Store` 的提交（可配置） |
 | 同步协议不是正式公开的 API | 服务器升级后行为变化 | 只用桌面客户端已用的接口；CI 针对多个 Seafile 版本跑端到端测试 |
 | seahub 代签接口在 Pro 上的兼容性 | Pro 版 seahub 不能加载自定义 Django app，或升级后内部函数变化 | M0 阶段在 Pro 13.0 上验证；接口代码只调用 TokenV2 的签发函数；CI 同时跑 13.0 和 14.0 beta |
