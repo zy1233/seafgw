@@ -13,5 +13,8 @@
 pub mod chunker;
 pub mod error;
 pub mod objects;
+pub mod store;
+pub mod transport;
+pub mod tree;
 
 pub use error::{Error, Result};

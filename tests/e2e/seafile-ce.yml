@@ -20,6 +20,9 @@ services:
     image: ${SEAFILE_IMAGE:-seafileltd/seafile-mc:13.0-latest}
     ports:
       - "${SEAFILE_PORT:-8000}:80"
+    # Drop the IPv6 listen line: test hosts without IPv6 make nginx exit.
+    command: ["/sbin/my_init", "--", "sh", "-c",
+              "sed -i '/\\[::\\]/d' /etc/nginx/sites-enabled/*.conf; exec /scripts/enterpoint.sh"]
     environment:
       SEAFILE_MYSQL_DB_HOST: db
       SEAFILE_MYSQL_DB_USER: seafile
