@@ -21,5 +21,7 @@ libc.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
 tempfile.workspace = true
 tiny_http = "0.12"

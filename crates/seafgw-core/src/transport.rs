@@ -363,6 +363,20 @@ pub struct AccountInfo {
     pub total: i64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl ServerInfo {
+    pub fn is_pro(&self) -> bool {
+        self.features.iter().any(|f| f == "seafile-pro")
+    }
+}
+
 /// Client for the seahub Web API with one user's API token.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -430,6 +444,20 @@ impl ApiClient {
             return Err(Error::Unauthorized);
         }
         Ok(map_status(r, "auth-token")?.json::<T>()?.token)
+    }
+
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    pub fn server_url(&self) -> &str {
+        &self.base
+    }
+
+    /// `GET /api2/server-info/`: version and feature list ("seafile-pro"
+    /// on Seafile Pro).
+    pub fn server_info(&self) -> Result<ServerInfo> {
+        Ok(send_retry(|| self.req(reqwest::Method::GET, "/api2/server-info/"), "server-info")?.json()?)
     }
 
     pub fn account_info(&self) -> Result<AccountInfo> {

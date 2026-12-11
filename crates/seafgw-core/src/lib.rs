@@ -12,6 +12,9 @@
 
 pub mod chunker;
 pub mod error;
+pub mod fs;
+pub mod inode;
+pub mod library;
 pub mod objects;
 pub mod store;
 pub mod transport;

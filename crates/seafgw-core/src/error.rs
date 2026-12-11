@@ -18,6 +18,8 @@ pub enum Error {
     PermissionDenied,
     #[error("read-only library or file")]
     ReadOnly,
+    #[error("cross-library rename")]
+    CrossDevice,
     #[error("file is locked by another user")]
     Locked,
     #[error("out of quota")]
@@ -49,7 +51,10 @@ impl Error {
             Error::IsDir => libc::EISDIR,
             Error::NotEmpty => libc::ENOTEMPTY,
             Error::PermissionDenied | Error::Unauthorized => libc::EACCES,
-            Error::ReadOnly => libc::EROFS,
+            // Windows shows "access denied" for EACCES; EROFS shows as
+            // "media write protected", which confuses users.
+            Error::ReadOnly => libc::EACCES,
+            Error::CrossDevice => libc::EXDEV,
             // Samba maps ETXTBSY to NT_STATUS_SHARING_VIOLATION.
             Error::Locked => libc::ETXTBSY,
             Error::NoQuota => libc::EDQUOT,
