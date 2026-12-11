@@ -44,7 +44,10 @@ impl TokenProvider for Delegated {
         let r = self
             .http
             .post(&self.url)
-            .json(&serde_json::json!({ "username": email }))
+            .json(&serde_json::json!({
+                "username": email,
+                "client_version": concat!("seafgw-", env!("CARGO_PKG_VERSION")),
+            }))
             .send()
             .context("token request")?;
         let status = r.status();
@@ -63,7 +66,7 @@ pub fn provider(cfg: &Config) -> Result<Box<dyn TokenProvider>> {
             let map: HashMap<String, String> = toml::from_str(&text)?;
             Ok(Box::new(StaticTokens(map)))
         }
-        Token::Delegated { endpoint, client_cert, client_key, ca } => {
+        Token::Delegated { endpoint, url, client_cert, client_key, ca } => {
             let mut pem = std::fs::read(client_cert).with_context(|| format!("read {}", client_cert.display()))?;
             pem.push(b'\n');
             pem.extend(std::fs::read(client_key).with_context(|| format!("read {}", client_key.display()))?);
@@ -79,7 +82,7 @@ pub fn provider(cfg: &Config) -> Result<Box<dyn TokenProvider>> {
             }
             Ok(Box::new(Delegated {
                 http: b.build()?,
-                url: format!("{}{}", cfg.server.url.trim_end_matches('/'), endpoint),
+                url: url.clone().unwrap_or_else(|| format!("{}{}", cfg.server.url.trim_end_matches('/'), endpoint)),
             }))
         }
     }

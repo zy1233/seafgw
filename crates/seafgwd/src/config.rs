@@ -81,6 +81,9 @@ pub enum Token {
     Delegated {
         #[serde(default = "default_endpoint")]
         endpoint: String,
+        /// Full URL of the token endpoint when it is not under
+        /// `server.url` (for example, a separate mTLS port).
+        url: Option<String>,
         client_cert: PathBuf,
         client_key: PathBuf,
         /// Extra CA for the server certificate (private CA).
