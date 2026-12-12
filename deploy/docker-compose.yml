@@ -2,7 +2,7 @@
 #
 # ./config/seafgwd.toml   from deploy/gateway/seafgwd.toml
 # ./config/pki/           gateway.crt, gateway.key (and server-ca.crt)
-# ./config/users          optional local SMB users, "name:password" lines
+# ./config/users          optional local users, "name:password[:uid]" lines
 # ./config/smb.local.conf optional extra [global] settings (AD membership)
 services:
   seafgw:
@@ -13,6 +13,9 @@ services:
     restart: unless-stopped
     ports:
       - "${SEAFGW_SMB_PORT:-445}:445"
+      # NFS ([nfs] enabled = true). Docker's port proxy hides the client
+      # port: set require_privileged_port = false, or use host networking.
+      # - "2049:2049"
     devices:
       - /dev/fuse
     cap_add:

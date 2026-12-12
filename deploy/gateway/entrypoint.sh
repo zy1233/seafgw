@@ -15,14 +15,16 @@ else
     : > /run/seafgw/smb.local.conf
 fi
 
-# Local SMB users, one "name:password" per line. Not needed when the
-# gateway is an AD domain member (put the domain settings in
-# /etc/seafgw/smb.local.conf and join the domain).
+# Local users, one "name:password[:uid]" per line. The password is for
+# SMB. Give the uid when NFS clients use the user: it must be the user's
+# uid on the clients. Not needed when the gateway is an AD domain member
+# (put the domain settings in /etc/seafgw/smb.local.conf and join the
+# domain).
 if [ -f "$USERS" ]; then
-    while IFS=: read -r name pw; do
+    while IFS=: read -r name pw uid; do
         case $name in ''|\#*) continue ;; esac
         if ! id "$name" >/dev/null 2>&1; then
-            useradd -M -d /nonexistent -s /usr/sbin/nologin "$name"
+            useradd -M -d /nonexistent -s /usr/sbin/nologin ${uid:+-u "$uid"} "$name"
         fi
         printf '%s\n%s\n' "$pw" "$pw" | smbpasswd -a -s "$name" >/dev/null
     done < "$USERS"

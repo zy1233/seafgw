@@ -4,11 +4,15 @@
 //! it connects a user to the share; seafgwd then mounts that user's
 //! libraries at `<mount_root>/<user>` and Samba exports that directory.
 //!
+//! With `[nfs] enabled = true` it also serves the libraries over NFSv3; an
+//! NFS uid maps to a gateway user (see `config::Nfs`).
+//!
 //! `seafgwd mount` mounts the libraries of one user in the foreground (for
 //! tests and for single-user use).
 
 mod config;
 mod gateway;
+mod nfs;
 mod token;
 
 use std::io::{BufRead, BufReader, Write};
@@ -178,8 +182,12 @@ fn serve(path: PathBuf) -> Result<()> {
             gw.check_tokens();
         });
     }
+    let nfs = if gw.config().nfs.enabled { Some(nfs::start(gw.clone())?) } else { None };
     wait();
     info!("stopping: committing changes and unmounting");
+    if let Some(n) = nfs {
+        n.stop();
+    }
     gw.shutdown();
     let _ = std::fs::remove_file(&socket);
     Ok(())
@@ -218,7 +226,7 @@ fn handle(gw: &gateway::Gateway, c: UnixStream) -> Result<()> {
         }
         "list" => {
             for (u, e, p) in gw.list() {
-                writeln!(w, "{u} {e} {}", p.display())?;
+                writeln!(w, "{u} {e} {p}")?;
             }
             writeln!(w, "ok")?;
         }

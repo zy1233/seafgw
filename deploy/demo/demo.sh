@@ -11,6 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 web_port=${SEAFGW_DEMO_WEB_PORT:-8000}
 smb_port=${SEAFGW_DEMO_SMB_PORT:-1445}
+nfs_port=${SEAFGW_DEMO_NFS_PORT:-12049}
 admin_pw=${SEAFGW_DEMO_ADMIN_PASSWORD:-demo-admin}
 web=http://127.0.0.1:$web_port
 dc() { docker compose "$@"; }
@@ -40,9 +41,18 @@ up() {
     wait_web
 
     # Demo user alice.
-    tok=$(curl -fsS -d username=admin@seafgw.demo -d "password=$admin_pw" "$web/api2/auth-token/" | json '["token"]')
-    curl -fsS -o /dev/null -X PUT -H "Authorization: Token $tok" \
-        -d password=demo-alice -d is_active=true "$web/api2/accounts/alice@seafgw.demo/"
+    # setup-server.sh restarts Seafile; retry until the new seahub answers.
+    tok=
+    for _ in $(seq 1 60); do
+        tok=$(curl -fsS -d username=admin@seafgw.demo -d "password=$admin_pw" "$web/api2/auth-token/" 2>/dev/null | json '["token"]' 2>/dev/null) && break
+        sleep 5
+    done
+    [ -n "$tok" ] || { echo "cannot log in to Seafile as admin" >&2; exit 1; }
+    # Create alice once (a second PUT fails on Seafile 13).
+    if ! curl -fsS -o /dev/null -d username=alice@seafgw.demo -d password=demo-alice "$web/api2/auth-token/" 2>/dev/null; then
+        curl -fsS -o /dev/null -X PUT -H "Authorization: Token $tok" \
+            -d password=demo-alice -d is_active=true "$web/api2/accounts/alice@seafgw.demo/"
+    fi
 
     cat > run/gateway/seafgwd.toml <<CONF
 [server]
@@ -62,8 +72,15 @@ url = "https://seafgw-tokenproxy:8443/api/v2.1/seafgw/user-token/"
 client_cert = "/etc/seafgw/pki/gateway.crt"
 client_key = "/etc/seafgw/pki/gateway.key"
 ca = "/etc/seafgw/pki/server-ca.crt"
+
+[nfs]
+enabled = true
+export = "/seafile"
+# Docker's port proxy hides the client address and port.
+allowed_networks = ["0.0.0.0/0"]
+require_privileged_port = false
 CONF
-    printf 'alice:demo-alice-smb\nadmin:demo-admin-smb\n' > run/gateway/users
+    printf 'alice:demo-alice-smb:1000\nadmin:demo-admin-smb:1001\n' > run/gateway/users
     chmod 600 run/gateway/users run/gateway/pki/gateway.key
 
     docker image inspect seafgw:latest >/dev/null 2>&1 || dc --profile gateway build seafgw
@@ -75,6 +92,9 @@ seafgw demo is running.
   SMB share:    \\\\<this host>\\seafile, port $smb_port
                 users alice / demo-alice-smb, admin / demo-admin-smb
   Linux test:   smbclient //127.0.0.1/seafile -p $smb_port -U alice%demo-alice-smb -c ls
+  NFS:          sudo mount -t nfs -o vers=3,nolock,port=$nfs_port,mountport=$nfs_port <this host>:/seafile /mnt
+                uid 1000 = alice, uid 1001 = admin; files under /mnt/<user>/<library>
+                (demo only: the NFS port accepts every client)
 MSG
 }
 

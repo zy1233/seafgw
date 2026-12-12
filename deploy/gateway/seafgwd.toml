@@ -45,3 +45,24 @@ poll_ms = 5000
 [locks]
 # auto: use Seafile file locks when the server is Seafile Pro.
 mode = "auto"
+
+[nfs]
+# NFSv3 export: /seafile/<user>/<library>/... Mount it once per client:
+#   mount -t nfs -o vers=3,nolock gw:/seafile /mnt/seafile
+# NFSv3 trusts the uid that the client sends. Use it only in a trusted
+# network, and list the client networks.
+enabled = false
+listen = "0.0.0.0:2049"
+export = "/seafile"
+allowed_networks = ["10.0.0.0/8"]
+# Only accept clients that connect from a port below 1024 (root on the
+# client). Set to false behind NAT or a port proxy.
+require_privileged_port = true
+# A file is closed (and queued for commit) after this many ms without writes.
+write_idle_ms = 1000
+
+# uid -> user name. Other uids come from the system user database (local
+# accounts, or LDAP through NSS). The user name maps to a Seafile account
+# like an SMB user name ([users]). root and nobody have no access.
+[nfs.uid_map]
+# "1000" = "zhang"

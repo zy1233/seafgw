@@ -1,0 +1,17 @@
+[package]
+name = "seafgw-nfs"
+description = "NFSv3 adapter for libseafgw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+seafgw-core.workspace = true
+zerofs_nfsserve = { path = "../../third_party/zerofs_nfsserve" }
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio-util = "0.7"
+parking_lot.workspace = true
+tracing.workspace = true
+libc.workspace = true

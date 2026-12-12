@@ -254,6 +254,21 @@ impl SeafFs {
         Ok(a)
     }
 
+    /// Inode of the parent directory of `ino` (the root is its own parent).
+    pub fn parent(&self, ino: u64) -> Result<u64> {
+        if ino == ROOT_INO {
+            return Ok(ROOT_INO);
+        }
+        let ip = self.path_of(ino)?;
+        let loc = parse_internal(&ip).ok_or(Error::NotFound)?;
+        if loc.path == "/" {
+            return Ok(ROOT_INO);
+        }
+        let comps = split_path(&loc.path);
+        let parent = comps[..comps.len() - 1].join("/");
+        self.inodes.ino(&format!("/{}{}{}", loc.repo, if parent.is_empty() { "" } else { "/" }, parent))
+    }
+
     /// Keeps the attributes of a file that is about to disappear.
     fn keep_orphan(&self, ipath: &str) {
         let Ok(Some(ino)) = self.inodes.lookup(ipath) else { return };

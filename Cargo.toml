@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/seafgw-core",
     "crates/seafgw-fuse",
+    "crates/seafgw-nfs",
     "crates/seafgwd",
 ]
 
@@ -16,6 +17,7 @@ rust-version = "1.80"
 [workspace.dependencies]
 seafgw-core = { path = "crates/seafgw-core" }
 seafgw-fuse = { path = "crates/seafgw-fuse" }
+seafgw-nfs = { path = "crates/seafgw-nfs" }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

@@ -2,19 +2,19 @@
 
 2026-12-11
 
-建议：在一台 Linux 网关机上运行 seafgwd。它用 Rust 写的核心库 libseafgw，通过 Seafile 现有的 HTTP 同步协议读写资料库，对外提供 SMB、NFS 和 WebDAV。Windows、macOS、Linux 用系统自带的客户端挂载。目标服务器是 Seafile Pro 13.0（当前最新正式版）。seaf-server 不改；seahub 只加一个网关代签令牌的接口。
+建议：在一台 Linux 网关机上运行 seafgwd。它用 Rust 写的核心库 libseafgw，通过 Seafile 现有的 HTTP 同步协议读写资料库，对外提供 SMB 和 NFS。Windows、macOS、Linux 用系统自带的客户端挂载。目标服务器是 Seafile Pro 13.0（当前最新正式版）。seaf-server 不改；seahub 只加一个网关代签令牌的接口。
 
 ## 目标与范围
 
 **目标：**
 
-- Windows、Linux、macOS 用系统自带的 SMB（或 NFS、WebDAV）客户端挂载 Seafile 资料库，并且可以读写。客户机不装软件。
+- Windows、Linux、macOS 用系统自带的 SMB（或 NFS）客户端挂载 Seafile 资料库，并且可以读写。客户机不装软件。
 - 每个用户用自己的 Seafile 身份访问。服务器端的共享权限、只读共享、Pro 文件夹权限、配额都有效。
 - 网关和 Seafile Pro 文件锁联动：网关里正在编辑的文件，其他客户端看到“已锁定”；别人锁住的文件，网关里只能只读打开。
 - 一个核心库处理所有与 Seafile 的读写；每种协议只写一个薄的适配层。
 - 不修改 seaf-server。seahub 只增加一个网关代签令牌的接口。
 
-**部署形态：只做网关模式。** 一台 Linux 网关机运行 seafgwd，对外提供 SMB、NFS 和 WebDAV。Windows 资源管理器“映射网络驱动器”、macOS Finder“连接服务器 smb://”、Linux `mount -t cifs` 或文件管理器都能直接挂载。
+**部署形态：只做网关模式。** 一台 Linux 网关机运行 seafgwd，对外提供 SMB 和 NFS。Windows 资源管理器“映射网络驱动器”、macOS Finder“连接服务器 smb://”、Linux `mount -t cifs` 或文件管理器都能直接挂载。
 
 **本期不做：**
 
@@ -29,10 +29,10 @@
 ## 总体架构
 
 ```text
- Windows / macOS / Linux 客户端（系统自带 SMB、NFS、WebDAV 客户端）
+ Windows / macOS / Linux 客户端（系统自带 SMB、NFS 客户端）
                  │
  ┌───────────────┴────────────────────────────────────┐
- │ 适配层：Samba（FUSE 挂载 / VFS 模块）、NFS-Ganesha FSAL、WebDAV │
+ │ 适配层：Samba（FUSE 挂载 / VFS 模块）、NFS（进程内）、NFS-Ganesha FSAL │
  ├────────────────────────────────────────────────────┤
  │ 核心库 libseafgw：目录树、缓存、提交队列、inode 表、文件锁   │
  └───────────────┬────────────────────────────────────┘
@@ -162,7 +162,7 @@ rename、unlink、mkdir、rmdir 也作为改动进入同一个队列，所以“
   - 审计：每次签发都记日志（网关、用户、时间、来源 IP）。
   - 保存：令牌在网关上加密存放，只在内存里明文使用。
 - **用户名对应：** SMB 和 Seafile 接同一个 LDAP/AD。smbd 认证后的用户名（如 `DOMAIN\zhang`）按配置规则映射成 Seafile 账号。
-- **安全边界：** 网关凭据能代表任何用户，必须单独保护：凭据文件只有 seafgwd 能读，网关机只开放 SMB、NFS、WebDAV 和管理端口。
+- **安全边界：** 网关凭据能代表任何用户，必须单独保护：凭据文件只有 seafgwd 能读，网关机只开放 SMB、NFS 和管理端口。
 - **seahub 改动的形式：** 做成独立的 Django app，放在本仓库 `seahub-plugin/`，通过 `seahub_settings.py` 加载，不改 seahub 原有代码。Pro 版 seahub 能否这样加载、TokenV2 的签发函数能否直接调用，要在 M0 阶段先在 Pro 13.0 上验证。
 
 ### 稳定 inode
@@ -176,10 +176,9 @@ Seafile 的文件 ID 是内容哈希，每次修改都会变，不能当 inode�
 | 协议 | 选用实现 | 运行方式 | 客户端 | 优先级 |
 | --- | --- | --- | --- | --- |
 | SMB 2/3 | Samba + 自写 VFS 模块 `vfs_seafile`（C） | smbd 内的模块通过套接字调用 seafgwd | Windows、macOS、Linux 自带 | 高 |
-| NFSv3 | Rust `nfsserve` 库，进程内 | seafgwd 直接监听 | Linux、macOS 自带 | 中 |
+| NFSv3 | Rust `zerofs_nfsserve` 库（`nfsserve` 的维护分支），进程内 | seafgwd 直接监听 | Linux、macOS 自带 | 中 |
 | NFSv4.1 | nfs-ganesha + 自写 FSAL（C） | ganesha 内的模块通过套接字调用 seafgwd | Linux、macOS | 低 |
 | FUSE | Rust `fuser` 库，进程内 | 网关内部底座：MVP 阶段每个用户一个挂载点，给 Samba 导出；M4 起由 vfs\_seafile 代替 | 不直接对外 | 高（MVP） |
-| WebDAV | Rust `dav-server` 库，进程内 | seafgwd 直接监听 | 三平台自带 | 低 |
 
 ### SMB：为什么用 Samba VFS 模块
 
@@ -192,13 +191,21 @@ Seafile 的文件 ID 是内容哈希，每次修改都会变，不能当 inode�
 
 ### NFS
 
-- 第一步用进程内的 NFSv3（`nfsserve`），实现简单，Linux 和 macOS 都能直接 `mount -t nfs`。
-- NFSv3 只有 uid/gid 认证，只能用在可信内网；uid 到 Seafile 用户的对应关系从 LDAP 读取。
-- 需要按用户强认证时，再做 nfs-ganesha FSAL，用 NFSv4.1 + Kerberos。
+- 用进程内的 NFSv3（`zerofs_nfsserve`，见下），Linux 和 macOS 都能直接 `mount -t nfs`。
+- NFSv3 只有 uid/gid 认证（AUTH_SYS），只能用在可信内网。网关按客户端地址（CIDR 列表）和源端口（默认要求小于 1024）过滤连接。
+- uid 到 Seafile 用户：先查配置里的 `[nfs.uid_map]`，再查网关机上同 uid 的系统账号（账号可来自 LDAP/AD，经 sssd 或 winbind）。root（uid 0）和 nobody 只能通过 `uid_map` 对应。
+- 导出路径 `/seafile` 下每个用户一个目录：`/seafile/<用户>/<资料库>/...`。根目录只列出调用者自己的目录。原因：NFS 客户端按文件句柄缓存目录内容，不区分 uid，所以不同用户的内容必须放在不同的目录里，句柄也不同。访问别的用户的目录得到“权限不足”。
+- 文件句柄 = 用户序号（16 位）+ inode（48 位）。用户序号存在网关的 SQLite 里，inode 也持久，所以网关重启后句柄仍然有效。inode 从随机起点开始，避免重建缓存后旧句柄指到别的文件。
+- 写入：NFSv3 没有 open/close，网关为每个正在写的文件保留一个写入句柄，空闲 1 秒（`write_idle_ms`）后关闭，之后走正常的批量提交。COMMIT 时立即落盘到暂存文件。网关停止时先关闭所有写入句柄。
+- 不支持：符号链接、硬链接、设备文件（返回 NFS3ERR_PERM）；chmod、chown 被忽略。权限位反映资料库是否可写。
+- 不用 portmapper：客户端挂载时写明端口（`port=2049,mountport=2049`）。
+- 需要按用户强认证时，再做 nfs-ganesha FSAL，用 NFSv4.1 + Kerberos（M5）。
 
-### WebDAV
+**为什么用 `zerofs_nfsserve`：** HuggingFace 的 `nfsserve` 已经不维护。`zerofs_nfsserve` 是它的维护分支，并且把调用者的 uid/gid 传给文件系统接口，网关要用它区分用户。它放在 `third_party/zerofs_nfsserve`（原代码 BSD-3-Clause，分支的修改 AGPL-3.0），本项目只加了按客户端地址过滤连接，以及 accept 出错时不退出。说明见 `third_party/zerofs_nfsserve/SEAFGW-NOTICE.md`。
 
-SeafDAV 已经存在，所以优先级最低。自带 WebDAV 的好处是复用批量提交、块缓存和文件锁联动。用户用 HTTPS 上的 Basic 认证，网关先向 LDAP/AD 校验密码，再走网关代签取令牌，和 SMB 相同。
+### 不做 WebDAV
+
+用户在 M3 决定不做 WebDAV。需要 WebDAV 时用 Seafile 自带的 SeafDAV。
 
 ## 语言、仓库布局、与 fork 的关系
 
@@ -206,7 +213,7 @@ SeafDAV 已经存在，所以优先级最低。自带 WebDAV 的好处是复用�
 
 | 选项 | 优点 | 缺点 |
 | --- | --- | --- |
-| **Rust（选用）** | 内存安全；有 `fuser`、`nfsserve`、`dav-server` 现成库；能导出 C ABI 给 Samba、ganesha | 同步协议、对象格式、CDC 要按 fork 里的 C 代码重写 |
+| **Rust（选用）** | 内存安全；有 `fuser`、`nfsserve` 现成库；能导出 C ABI 给 Samba、ganesha | 同步协议、对象格式、CDC 要按 fork 里的 C 代码重写 |
 | C，直接复用 fork 的代码 | `fs-mgr`、`cdc`、`http-tx-mgr` 可以直接拿来 | 这些代码和 sync-mgr、数据库、事件循环耦合很深，拆出来工作量不小；内存安全问题要自己扛；fork 是 GPLv2-only，复制它的代码就不能和 GPLv3 的 Samba 模块合用 |
 | Go，参考 seafile-server 的 `fileserver/` | 服务器的 Go 代码已有对象管理和合并 | Go 运行时不适合嵌进 smbd、ganesha 进程 |
 
@@ -220,7 +227,6 @@ seafgw/
     seafgw-ipc/        seafgwd 与外部模块之间的本机协议（Unix 套接字）
     seafgw-fuse/       FUSE 适配（网关内部底座，MVP 用）
     seafgw-nfs/        NFSv3 适配
-    seafgw-dav/        WebDAV 适配
     seafgwd/           守护进程：配置、用户会话、代签令牌存储、管理网页
   adapters/            GPL-3.0-or-later
     samba-vfs/         vfs_seafile.c，随 Samba 源码树编译
@@ -248,7 +254,7 @@ M0 到 M2 完成后，Windows、macOS、Linux 就能用自带 SMB 读写挂载�
 | M0 协议核心 | `transport`、`objects`、`chunker`；只读列库、走目录、读文件；用 seafile-server 和 seaf-cli 生成标准答案 | 对象和分块结果与 C 实现逐字节一致；能读出任意非加密库的文件 |
 | M1 可写核心 + Linux FUSE | 暂存文件、覆盖层、提交队列、稳定 inode、远端变化检测；`seafgw-fuse` | pjdfstest 主要用例通过；网关写入后 seaf-cli 同步结果一致；并发修改产生冲突副本而不丢数据 |
 | M2 SMB 网关 MVP | 每用户一个 FUSE 挂载 + Samba 共享；seahub 网关代签接口（`seahub-plugin`）；Pro 文件锁联动；docker compose 一键部署 | Windows 资源管理器、macOS Finder、Linux `mount.cifs` 都能读写；Word、Excel 保存正常；权限与 Web 端一致；网关里正在编辑的文件在 Web 端显示已锁定；在 Web 端删除网关设备后，该用户立即断开 |
-| M3 NFSv3 + WebDAV | `seafgw-nfs`、`seafgw-dav` 进程内适配 | Linux、macOS `mount -t nfs` 读写正常；网关重启后 NFS 句柄仍有效 |
+| M3 NFSv3 | `seafgw-nfs` 进程内适配 | Linux、macOS `mount -t nfs` 读写正常；网关重启后 NFS 句柄仍有效 |
 | M4 原生 Samba VFS 模块 | `vfs_seafile` + IPC + 文件描述符传递，去掉 FUSE 这一层 | smbtorture 基本套件通过；吞吐量不低于 M2 的 FUSE 方案 |
 | M5 可选增强 | nfs-ganesha FSAL（NFSv4.1 + Kerberos）；管理网页列出冲突副本和锁状态，支持手动解锁 | 按实际需要排期 |
 

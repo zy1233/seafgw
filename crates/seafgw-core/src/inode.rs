@@ -4,6 +4,10 @@
 //! mapping is kept in SQLite so that the numbers stay the same after a
 //! restart (NFS file handles depend on this). A rename moves the number with
 //! the path; the paths below a renamed directory move too.
+//!
+//! A new table starts its numbers at a random base below 2^46. If the cache
+//! directory is lost, the new table uses other numbers, so an old NFS file
+//! handle gives "stale handle" and never names another file.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -14,6 +18,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::Result;
 
 pub const ROOT_INO: u64 = 1;
+
+/// Inode numbers stay below this, so that adapters can put other data in
+/// the high bits (the NFS adapter puts a user slot there).
+pub const INO_LIMIT: u64 = 1 << 48;
+
+/// Path of the row that fixes the random base. It is not a valid path.
+const BASE_ROW: &str = "#base";
 
 pub struct InodeTable {
     db: Mutex<Connection>,
@@ -40,7 +51,13 @@ impl InodeTable {
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS inodes (ino INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);",
         )?;
+        let fresh: i64 = db.query_row("SELECT count(*) FROM inodes", [], |r| r.get(0))?;
         db.execute("INSERT OR IGNORE INTO inodes (ino, path) VALUES (?1, '/')", params![ROOT_INO as i64])?;
+        if fresh == 0 {
+            // New numbers are max(ino) + 1, so this row sets the base.
+            let base = rand::random::<u64>() % (1u64 << 46) + (1 << 20);
+            db.execute("INSERT OR IGNORE INTO inodes (ino, path) VALUES (?1, ?2)", params![base as i64, BASE_ROW])?;
+        }
         Ok(InodeTable { db: Mutex::new(db), cache: Mutex::new(HashMap::new()) })
     }
 
@@ -55,6 +72,10 @@ impl InodeTable {
         }
         db.execute("INSERT INTO inodes (path) VALUES (?1)", params![path])?;
         let ino = db.last_insert_rowid() as u64;
+        if ino >= INO_LIMIT {
+            db.execute("DELETE FROM inodes WHERE ino = ?1", params![ino as i64])?;
+            return Err(crate::Error::Invalid("inode numbers used up".into()));
+        }
         self.cache.lock().insert(ino, path.to_string());
         Ok(ino)
     }
@@ -69,13 +90,17 @@ impl InodeTable {
     }
 
     pub fn path(&self, ino: u64) -> Result<Option<String>> {
+        if ino == 0 || ino >= INO_LIMIT {
+            return Ok(None);
+        }
         if let Some(p) = self.cache.lock().get(&ino) {
             return Ok(Some(p.clone()));
         }
         let db = self.db.lock();
         let p: Option<String> = db
             .query_row("SELECT path FROM inodes WHERE ino = ?1", params![ino as i64], |r| r.get(0))
-            .optional()?;
+            .optional()?
+            .filter(|p: &String| p.starts_with('/'));
         if let Some(p) = &p {
             self.cache.lock().insert(ino, p.clone());
         }
@@ -130,5 +155,16 @@ mod tests {
         assert_eq!(t.ino("/r/c").unwrap(), a);
         t.remove("/r/c").unwrap();
         assert_eq!(t.path(b).unwrap(), None);
+    }
+
+    #[test]
+    fn random_base() {
+        let t = InodeTable::in_memory().unwrap();
+        let a = t.ino("/r").unwrap();
+        assert!(a > 1 << 20 && a < INO_LIMIT, "{a}");
+        let u = InodeTable::in_memory().unwrap();
+        assert_ne!(u.ino("/r").unwrap(), a);
+        // The base row is not a path.
+        assert_eq!(t.path(a - 1).unwrap(), None);
     }
 }
