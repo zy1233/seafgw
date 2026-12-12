@@ -21,6 +21,23 @@ pub struct Config {
     pub locks: Locks,
     #[serde(default)]
     pub nfs: Nfs,
+    #[serde(default)]
+    pub vfs: Vfs,
+}
+
+/// Socket for the Samba VFS module `vfs_seafile`. With it, Samba reads and
+/// writes the libraries without a FUSE mount. Only root can connect.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Vfs {
+    pub enabled: bool,
+    pub socket: std::path::PathBuf,
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        Vfs { enabled: true, socket: "/run/seafgw/vfs.sock".into() }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

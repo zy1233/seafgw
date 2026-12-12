@@ -392,6 +392,37 @@ impl SeafFs {
         Ok(())
     }
 
+    /// A descriptor with the content of an open handle: the writable copy
+    /// for a write handle, a read-only file for a read handle.
+    pub fn handle_file(&self, fh: u64) -> Result<std::fs::File> {
+        let (lib, src) = match self.handles.lock().get(&fh) {
+            Some(Handle::Read { lib, src }) => (lib.clone(), src.clone()),
+            Some(Handle::Write { lib, w, .. }) => (lib.clone(), ReadSrc::Writer(w.clone())),
+            None => return Err(Error::Invalid("bad file handle".into())),
+        };
+        lib.read_file(&src)
+    }
+
+    /// Records that a write handle's file was changed through its
+    /// descriptor.
+    pub fn mark_written(&self, fh: u64) {
+        if let Some(Handle::Write { w, .. }) = self.handles.lock().get(&fh) {
+            w.mark_dirty();
+        }
+    }
+
+    /// Attributes of a path such as `/<library>/dir/file` ("/" is the root).
+    pub fn resolve(&self, path: &str) -> Result<Attr> {
+        let mut a = self.getattr(ROOT_INO)?;
+        for c in path.split('/').filter(|c| !c.is_empty()) {
+            if a.kind != Kind::Dir {
+                return Err(Error::NotDir);
+            }
+            a = self.lookup(a.ino, c)?;
+        }
+        Ok(a)
+    }
+
     pub fn release(&self, fh: u64) -> Result<()> {
         match self.handles.lock().remove(&fh) {
             Some(Handle::Write { lib, path, w }) => lib.release_writer(&path, &w),

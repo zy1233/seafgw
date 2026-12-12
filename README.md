@@ -9,13 +9,23 @@ Windows、macOS、Linux 用系统自带的客户端挂载，客户机不需要�
 ## 工作方式
 
 1. 用户用 SMB 连接网关的共享 `seafile`。
-2. Samba 在连接前运行 `seafgwctl mount <用户>`。
+2. Samba 的 VFS 模块 `vfs_seafile` 把已认证的用户名发给 seafgwd。
 3. seafgwd 向 seahub 插件申请这个用户的设备令牌（网关用 TLS 客户端证书证明身份），
-   再把用户能看到的非加密资料库挂载到 `/srv/seafgw/<用户>`（FUSE）。
+   之后按这个用户的权限提供资料库。文件数据不经过套接字：seafgwd 把暂存文件或
+   缓存文件的描述符交给 smbd，smbd 直接读写。
 4. 读文件时按块下载并缓存。写入的文件在关闭后成批上传，一批生成一次提交
    （安静 2 秒，最多 10 秒，最多 500 个改动）。
 5. 服务器上 head 已变时，服务器自动合并；同一文件两边都改时，生成冲突副本。
 6. 用户在网页“已连接设备”里删除 `seafgw@<网关名>` 后，网关在一个检查周期内断开该用户。
+
+SMB 有两种后端，用环境变量 `SEAFGW_SMB_BACKEND` 选择：
+
+- `vfs`（默认）：Samba VFS 模块，容器不需要 `/dev/fuse` 和 `CAP_SYS_ADMIN`。
+- `fuse`：M2 的方式。Samba 连接前运行 `seafgwctl mount <用户>`，
+  seafgwd 把资料库挂载到 `/srv/seafgw/<用户>`，Samba 导出这个目录。
+
+两种后端都不支持扩展属性、备用数据流、NT ACL、DOS 属性（只读、隐藏、系统）。
+seafgwd 重启时，vfs 后端已打开的文件句柄失效，未关闭文件的写入会丢失。
 
 NFSv3（默认关闭，配置 `[nfs]`）：
 
@@ -27,7 +37,7 @@ NFSv3（默认关闭，配置 `[nfs]`）：
 
 ## 快速试用
 
-需要 Docker（带 compose 插件）和能用 FUSE 的 Linux 主机。
+需要 Docker（带 compose 插件）的 Linux 主机（`fuse` 后端还要能用 FUSE）。
 
 ```sh
 cd deploy/demo
@@ -66,7 +76,22 @@ NFSv3（Linux 6.8 内核客户端，`vers=3,proto=tcp,nolock`）：
 - 网关重启前打开的读、写文件句柄在重启后继续可用；
 - 只读资料库不能写；一个 uid 不能读别的用户的目录；没有对应用户的 uid 只看到空目录。
 
-还没有测试：Seafile 专业版的文件锁、14.0、Windows 和 macOS 客户端（含 macOS NFS）、
+Samba VFS 模块（Samba 4.19.5，Ubuntu 24.04）：
+
+- smbtorture（`--target=samba3`）16 个 SMB2 套件：connect、tcon、mkdir、create、read、rw、dir、
+  rename、getinfo、setinfo、lock、sharemode、delete-on-close-perms、compound、oplock、lease。
+  同一 smbd、同样配置下，与本地磁盘共享相比失败项相同（各 33 项），都来自不支持的功能
+  （扩展属性、数据流、ACL、DOS 属性、配额）或 Samba 自己标为已知失败的测试。
+  只有 lock.granted 在本地磁盘失败（只适用于 Windows 2008），vfs 失败的 lease.timeout-disconnect
+  是上一次运行留下文件导致的，在本地磁盘连续运行两次也失败；
+- 吞吐量（同一台机器，smbclient，200 MB，5 次）：写入 vfs 942–1106 MB/s，FUSE 528–948 MB/s；
+  读取已提交文件 vfs 534–642 MB/s，FUSE 316–521 MB/s。vfs 不低于 FUSE；
+- smbclient 读写、建目录、改名、删除；20 MB 文件读回校验值一致；vfs 写入的文件在 FUSE 共享读出一致，反之也一致；
+- 客户端设的修改时间在提交后保留；
+- 网关镜像（默认 vfs 和 `fuse` 两种后端）启动后读写正常，vfs 写入的文件重启后用 fuse 读出一致。
+
+还没有测试：vfs 后端在 seafgwd 重启时的重连、多个用户同时用 vfs 后端、只读资料库经 vfs 后端写入、
+Seafile 专业版的文件锁、14.0、Windows 和 macOS 客户端（含 macOS NFS）、
 seaf-cli 一致性、NFS 源端口过滤（测试网络会改写源端口）。
 
 ## 设计

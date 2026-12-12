@@ -102,8 +102,28 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Current size. Another process can write to the file through a
+    /// descriptor from [`Writer::file`], so the file's own length counts.
     pub fn size(&self) -> u64 {
-        self.size.load(Ordering::Relaxed)
+        let len = self.file.lock().metadata().map(|m| m.len()).ok();
+        match len {
+            Some(n) => {
+                self.size.store(n, Ordering::Relaxed);
+                n
+            }
+            None => self.size.load(Ordering::Relaxed),
+        }
+    }
+
+    /// A descriptor of the open copy, for a process that writes to it
+    /// directly (the Samba VFS module). Call [`Writer::mark_dirty`] after.
+    pub fn file(&self) -> Result<File> {
+        Ok(self.file.lock().try_clone()?)
+    }
+
+    /// Records that the content changed outside [`Writer::write`].
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn write(&self, off: u64, data: &[u8]) -> Result<usize> {
@@ -115,8 +135,8 @@ impl Writer {
     }
 
     pub fn read(&self, off: u64, len: usize) -> Result<Vec<u8>> {
-        let f = self.file.lock();
         let size = self.size();
+        let f = self.file.lock();
         if off >= size {
             return Ok(Vec::new());
         }
@@ -451,6 +471,36 @@ impl Library {
                 FileContent::Remote { id } => ReadSrc::Remote { file_id: id, size: f.size },
                 FileContent::Local { staged } => ReadSrc::Local(staged),
             }),
+        }
+    }
+
+    /// A read-only file with the whole content of `src`, for a process
+    /// that reads it directly (the Samba VFS module). Remote content is
+    /// copied from the block cache into an unlinked temporary file.
+    pub fn read_file(self: &Arc<Self>, src: &ReadSrc) -> Result<File> {
+        match src {
+            ReadSrc::Writer(w) => w.file(),
+            ReadSrc::Local(s) => Ok(File::open(&s.path)?),
+            ReadSrc::Remote { file_id, size } => {
+                let tmp = self.new_tmp();
+                let r = (|| -> Result<File> {
+                    let mut out = File::options().read(true).write(true).create_new(true).open(&tmp)?;
+                    if *size > 0 {
+                        let fobj = self.file_obj(file_id)?;
+                        self.prefetch(fobj.block_ids.iter().take(4).cloned().collect());
+                        for bid in &fobj.block_ids {
+                            let mut b = File::open(self.block_file(bid)?)?;
+                            std::io::copy(&mut b, &mut out)?;
+                        }
+                    }
+                    if out.metadata()?.len() != *size {
+                        return Err(Error::Format(format!("size of {file_id} does not match")));
+                    }
+                    Ok(out)
+                })();
+                let _ = fs::remove_file(&tmp);
+                r
+            }
         }
     }
 

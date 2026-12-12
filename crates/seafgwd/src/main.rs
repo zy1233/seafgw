@@ -13,6 +13,7 @@
 mod config;
 mod gateway;
 mod nfs;
+mod vfs;
 mod token;
 
 use std::io::{BufRead, BufReader, Write};
@@ -181,6 +182,10 @@ fn serve(path: PathBuf) -> Result<()> {
             std::thread::sleep(gw.check_interval());
             gw.check_tokens();
         });
+    }
+    if gw.config().vfs.enabled {
+        let sock = gw.config().vfs.socket.clone();
+        vfs::start(gw.clone(), &sock)?;
     }
     let nfs = if gw.config().nfs.enabled { Some(nfs::start(gw.clone())?) } else { None };
     wait();
